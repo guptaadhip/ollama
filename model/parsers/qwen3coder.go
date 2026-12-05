@@ -21,11 +21,17 @@ type qwenParserState int
 const (
 	toolOpenTag  = "<tool_call>"
 	toolCloseTag = "</tool_call>"
+	// Qwen3-Coder models sometimes omit the <tool_call> wrapper and start a
+	// call with a bare <function=...> block, usually still followed by a
+	// closing </tool_call>. See https://github.com/ollama/ollama/issues/17353
+	bareFunctionOpen  = "<function="
+	bareFunctionClose = "</function>"
 )
 
 const (
 	qwenParserState_LookingForToolStart qwenParserState = iota
 	qwenParserState_CollectingToolContent
+	qwenParserState_CollectingBareFunction
 )
 
 type Qwen3CoderParser struct {
@@ -35,6 +41,13 @@ type Qwen3CoderParser struct {
 	callIndex int
 	// callSpace is the whitespace trimmed before the call being collected.
 	callSpace string
+	// lineStart reports whether the content emitted so far ends at the start
+	// of a line. A bare <function= block is only recognized at a line start,
+	// so prose that mentions the syntax is left alone.
+	lineStart bool
+	// flushing is set while the final buffer is parsed on done, so a partial
+	// closing tag is not waited for.
+	flushing bool
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -59,12 +72,14 @@ func (p *Qwen3CoderParser) PreservedTokens() []string {
 func (p *Qwen3CoderParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
 	p.callIndex = 0
+	p.lineStart = true
 	return tools // Qwen doesn't modify tools
 }
 
 func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.acc.WriteString(s)
 
+	p.flushing = done
 	events := p.parseEvents()
 	if done {
 		switch p.state {
@@ -74,9 +89,14 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 			}
 		case qwenParserState_CollectingToolContent:
 			events = append(events, qwenEventContent{content: toolOpenTag + p.acc.String()})
+		case qwenParserState_CollectingBareFunction:
+			// An unfinished bare block stays content, like a truncated tool call.
+			events = append(events, qwenEventContent{content: p.acc.String()})
 		}
 		p.acc.Reset()
 		p.state = qwenParserState_LookingForToolStart
+		p.lineStart = true
+		p.flushing = false
 	}
 
 	var toolCalls []api.ToolCall
@@ -85,6 +105,13 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 		switch event := event.(type) {
 		case qwenEventRawToolCall:
 			toolCall, err := parseToolCall(event, p.tools)
+			if err != nil && event.bare {
+				// A bare block was recognized heuristically; if it does not
+				// parse, pass it through as content instead of failing.
+				slog.Warn("qwen bare function block did not parse; returning it as content", "error", err)
+				sb.WriteString(event.raw)
+				continue
+			}
 			if err != nil {
 				// A request without tools asked for text, so a call we can't
 				// parse (such as a fine-tune's JSON call) goes back exactly as
@@ -146,6 +173,8 @@ type qwenEventRawToolCall struct {
 	raw string
 	// the whitespace trimmed around the call's tags
 	spaceBefore, spaceAfter string
+	// bare is set for a <function=...> block that had no <tool_call> wrapper.
+	bare bool
 }
 
 type qwenEventContent struct {
@@ -164,50 +193,86 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 
 	switch p.state {
 	case qwenParserState_LookingForToolStart:
-		if strings.Contains(p.acc.String(), toolOpenTag) {
+		acc := p.acc.String()
+		toolIdx := strings.Index(acc, toolOpenTag)
+		bareIdx := p.bareFunctionIndex(acc)
+		if toolIdx >= 0 && (bareIdx < 0 || toolIdx < bareIdx) {
 			// we found a full tool open tag, so we can emit the content before the
 			// tag, being sure to trim any trailing whitespace
-			split := strings.SplitN(p.acc.String(), toolOpenTag, 2)
-			before := split[0]
-			before = strings.TrimRightFunc(before, unicode.IsSpace)
-			p.callSpace = split[0][len(before):]
+			raw := acc[:toolIdx]
+			before := strings.TrimRightFunc(raw, unicode.IsSpace)
+			p.callSpace = raw[len(before):]
 			if len(before) > 0 {
 				events = append(events, qwenEventContent{content: before})
 			}
-			after := split[1]
 			p.acc.Reset()
-			p.acc.WriteString(after)
+			p.acc.WriteString(acc[toolIdx+len(toolOpenTag):])
 			p.state = qwenParserState_CollectingToolContent
 			return events, true
-		} else if overlap := overlap(p.acc.String(), toolOpenTag); overlap > 0 {
+		} else if bareIdx >= 0 {
+			// a bare <function= block at the start of a line opens a tool call
+			// without the wrapper; keep the opener, since it is part of the call
+			before := strings.TrimRightFunc(acc[:bareIdx], unicode.IsSpace)
+			if len(before) > 0 {
+				events = append(events, qwenEventContent{content: before})
+			}
+			p.acc.Reset()
+			p.acc.WriteString(acc[bareIdx:])
+			p.state = qwenParserState_CollectingBareFunction
+			return events, true
+		} else if overlap := max(overlap(acc, toolOpenTag), p.bareFunctionOverlap(acc)); overlap > 0 {
 			// we found a partial tool open tag, so we can emit the unambiguous part,
 			// which is the (trailing-whitespace trimmed) content before the partial
 			// tool open tag
-			beforePartialTag := p.acc.String()[:len(p.acc.String())-overlap]
+			beforePartialTag := acc[:len(acc)-overlap]
 			trailingWhitespaceLen := trailingWhitespaceLen(beforePartialTag)
 			ambiguousStart := len(beforePartialTag) - trailingWhitespaceLen
-			unambiguous := p.acc.String()[:ambiguousStart]
-			ambiguous := p.acc.String()[ambiguousStart:]
+			unambiguous := acc[:ambiguousStart]
+			ambiguous := acc[ambiguousStart:]
 			p.acc.Reset()
 			p.acc.WriteString(ambiguous)
 			if len(unambiguous) > 0 {
 				events = append(events, qwenEventContent{content: unambiguous})
+				p.lineStart = false
 			}
 			return events, false
 		} else {
 			// we found content that is entirely not a tool call. We should withhold
 			// any trailing whitespace in case this is the end of the content
-			whitespaceLen := trailingWhitespaceLen(p.acc.String())
-			ambiguousStart := len(p.acc.String()) - whitespaceLen
-			unambiguous := p.acc.String()[:ambiguousStart]
-			ambiguous := p.acc.String()[ambiguousStart:]
+			whitespaceLen := trailingWhitespaceLen(acc)
+			ambiguousStart := len(acc) - whitespaceLen
+			unambiguous := acc[:ambiguousStart]
+			ambiguous := acc[ambiguousStart:]
 			p.acc.Reset()
 			p.acc.WriteString(ambiguous)
 			if len(unambiguous) > 0 {
 				events = append(events, qwenEventContent{content: unambiguous})
+				p.lineStart = false
 			}
 			return events, false
 		}
+	case qwenParserState_CollectingBareFunction:
+		acc := p.acc.String()
+		end := bareFunctionEnd(acc)
+		if end < 0 {
+			return events, false
+		}
+		after := strings.TrimLeftFunc(acc[end:], unicode.IsSpace)
+		if strings.HasPrefix(after, toolCloseTag) {
+			// the stray closer that usually follows a bare block
+			after = strings.TrimLeftFunc(after[len(toolCloseTag):], unicode.IsSpace)
+		} else if len(after) > 0 && strings.HasPrefix(toolCloseTag, after) && !p.flushing {
+			// a closer may still be arriving
+			return events, false
+		} else if len(after) == 0 && !p.flushing {
+			return events, false
+		}
+		events = append(events, qwenEventRawToolCall{raw: acc[:end], bare: true})
+		p.acc.Reset()
+		p.acc.WriteString(after)
+		p.state = qwenParserState_LookingForToolStart
+		p.lineStart = true
+		return events, true
 	case qwenParserState_CollectingToolContent:
 		if strings.Contains(p.acc.String(), toolCloseTag) {
 			split := strings.SplitN(p.acc.String(), toolCloseTag, 2)
@@ -225,6 +290,7 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 				spaceAfter:  split[1][:len(split[1])-len(after)],
 			})
 			p.state = qwenParserState_LookingForToolStart
+			p.lineStart = true
 			return events, true
 		} else {
 			// note that we don't need to check the overlap here because we only plan
@@ -506,4 +572,60 @@ func escapeTextNode(sb *strings.Builder, s string) {
 			sb.WriteRune(r)
 		}
 	}
+}
+
+// bareFunctionIndex returns the index of a <function= opener that starts a
+// line, or -1. Text before it on the same line may only be whitespace.
+func (p *Qwen3CoderParser) bareFunctionIndex(acc string) int {
+	from := 0
+	for {
+		i := strings.Index(acc[from:], bareFunctionOpen)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		if p.atLineStart(acc[:i]) {
+			return i
+		}
+		from = i + 1
+	}
+}
+
+// bareFunctionOverlap is like overlap for the bare opener, counted only when
+// the partial opener starts a line.
+func (p *Qwen3CoderParser) bareFunctionOverlap(acc string) int {
+	o := overlap(acc, bareFunctionOpen)
+	if o > 0 && p.atLineStart(acc[:len(acc)-o]) {
+		return o
+	}
+	return 0
+}
+
+func (p *Qwen3CoderParser) atLineStart(before string) bool {
+	trimmed := strings.TrimRight(before, " \t")
+	if trimmed == "" {
+		return p.lineStart
+	}
+	return strings.HasSuffix(trimmed, "\n")
+}
+
+var bareFunctionTagRegex = regexp.MustCompile(`<parameter=[^>]*>|</parameter>|</function>`)
+
+// bareFunctionEnd returns the index just past the </function> that closes a
+// bare block (one not inside a parameter), or -1 if it has not arrived.
+func bareFunctionEnd(acc string) int {
+	depth := 0
+	for _, loc := range bareFunctionTagRegex.FindAllStringIndex(acc, -1) {
+		switch tag := acc[loc[0]:loc[1]]; {
+		case strings.HasPrefix(tag, "<parameter="):
+			depth++
+		case tag == "</parameter>":
+			if depth > 0 {
+				depth--
+			}
+		case tag == bareFunctionClose && depth == 0:
+			return loc[1]
+		}
+	}
+	return -1
 }
