@@ -140,3 +140,28 @@ func TestQwen3CoderBareFunctionIndexes(t *testing.T) {
 		t.Fatalf("calls = %#v, want indexes 0 and 1", calls)
 	}
 }
+
+// Before this change, a second <function> inside one <tool_call> was dropped
+// with no error and no content, so no client could recover it.
+func TestQwen3CoderSeveralFunctionsInOneToolCall(t *testing.T) {
+	read := func(p string) bareCall { return bareCall{"read", map[string]any{"path": p}} }
+	two := "<tool_call>\n<function=read>\n<parameter=path>\na\n</parameter>\n</function>\n<function=read>\n<parameter=path>\nb\n</parameter>\n</function>\n</tool_call>"
+	for _, mode := range []string{"whole", "streamed"} {
+		chunks := []string{two}
+		if mode == "streamed" {
+			chunks = chars(two)
+		}
+		content, calls := runBare(t, chunks)
+		if content != "" || !reflect.DeepEqual(calls, []bareCall{read("a"), read("b")}) {
+			t.Errorf("%s: content=%q calls=%#v", mode, content, calls)
+		}
+	}
+
+	// Text between the blocks is not a clean split: keep the strict path.
+	p := Qwen3CoderParser{}
+	p.Init(bareTestTools(), nil, nil)
+	_, _, calls, err := p.Add("<tool_call>\n<function=read>\n<parameter=path>\na\n</parameter>\n</function>\nstray\n<function=read>\n<parameter=path>\nb\n</parameter>\n</function>\n</tool_call>", true)
+	if err != nil || len(calls) != 1 {
+		t.Errorf("non-clean split: calls=%d err=%v, want the single-call path", len(calls), err)
+	}
+}

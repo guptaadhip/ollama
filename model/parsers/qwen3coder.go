@@ -104,30 +104,41 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 	for _, event := range events {
 		switch event := event.(type) {
 		case qwenEventRawToolCall:
-			toolCall, err := parseToolCall(event, p.tools)
-			if err != nil && event.bare {
-				// A bare block was recognized heuristically; if it does not
-				// parse, pass it through as content instead of failing.
-				slog.Warn("qwen bare function block did not parse; returning it as content", "error", err)
-				sb.WriteString(event.raw)
-				continue
-			}
-			if err != nil {
-				// A request without tools asked for text, so a call we can't
-				// parse (such as a fine-tune's JSON call) goes back exactly as
-				// the model wrote it. With tools, a client could mistake that
-				// text for the final answer, so it stays an error.
-				if len(p.tools) == 0 {
-					slog.Debug("qwen tool call not parsed, returning it as content", "error", err)
-					sb.WriteString(event.spaceBefore + toolOpenTag + event.raw + toolCloseTag + event.spaceAfter)
-					continue
+			// One wrapper can hold several well-formed <function> blocks;
+			// xml.Unmarshal would read only the first and drop the rest.
+			raws := []qwenEventRawToolCall{event}
+			if blocks := splitQwenFunctions(event.raw); blocks != nil {
+				raws = raws[:0]
+				for _, b := range blocks {
+					raws = append(raws, qwenEventRawToolCall{raw: b, bare: event.bare})
 				}
-				slog.Warn("qwen tool call parsing failed", "error", err)
-				return "", "", nil, err
 			}
-			toolCall.Function.Index = p.callIndex
-			p.callIndex++
-			toolCalls = append(toolCalls, toolCall)
+			for _, raw := range raws {
+				toolCall, err := parseToolCall(raw, p.tools)
+				if err != nil {
+					// A bare block was recognized heuristically; if it does not
+					// parse, pass it through as content instead of failing.
+					if raw.bare {
+						slog.Warn("qwen bare function block did not parse; returning it as content", "error", err)
+						sb.WriteString(raw.raw)
+						continue
+					}
+					// A request without tools asked for text, so a call we can't
+					// parse (such as a fine-tune's JSON call) goes back exactly as
+					// the model wrote it. With tools, a client could mistake that
+					// text for the final answer, so it stays an error.
+					if len(p.tools) == 0 {
+						slog.Debug("qwen tool call not parsed, returning it as content", "error", err)
+						sb.WriteString(event.spaceBefore + toolOpenTag + raw.raw + toolCloseTag + event.spaceAfter)
+						continue
+					}
+					slog.Warn("qwen tool call parsing failed", "error", err)
+					return "", "", nil, err
+				}
+				toolCall.Function.Index = p.callIndex
+				p.callIndex++
+				toolCalls = append(toolCalls, toolCall)
+			}
 		case qwenEventContent:
 			// TODO(drifkin): if the same turn contains multiple interleaved content
 			// events, we naively append them together here. See the note below about
@@ -628,4 +639,41 @@ func bareFunctionEnd(acc string) int {
 		}
 	}
 	return -1
+}
+
+var qwenFunctionTagRegex = regexp.MustCompile(`<function=[^>]*>|<parameter=[^>]*>|</parameter>|</function>`)
+
+// splitQwenFunctions splits a tool call body that holds several complete
+// <function=...>...</function> blocks separated only by whitespace. It
+// returns nil for a single block or anything less regular, so those keep the
+// single-call path and its strict errors.
+func splitQwenFunctions(raw string) []string {
+	var blocks []string
+	depth, start, last := 0, -1, 0
+	for _, loc := range qwenFunctionTagRegex.FindAllStringIndex(raw, -1) {
+		switch tag := raw[loc[0]:loc[1]]; {
+		case strings.HasPrefix(tag, "<function="):
+			if depth == 0 && start < 0 {
+				if strings.TrimSpace(raw[last:loc[0]]) != "" {
+					return nil
+				}
+				start = loc[0]
+			}
+		case strings.HasPrefix(tag, "<parameter="):
+			depth++
+		case tag == "</parameter>":
+			if depth > 0 {
+				depth--
+			}
+		case tag == "</function>":
+			if depth == 0 && start >= 0 {
+				blocks = append(blocks, raw[start:loc[1]])
+				start, last = -1, loc[1]
+			}
+		}
+	}
+	if start >= 0 || len(blocks) < 2 || strings.TrimSpace(raw[last:]) != "" {
+		return nil
+	}
+	return blocks
 }
