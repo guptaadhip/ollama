@@ -2940,6 +2940,10 @@ func (s *Server) PsHandler(c *gin.Context) {
 			ExpiresAt:     v.expiresAt,
 			ContextLength: contextLength,
 			Runner:        runner,
+
+			ActiveRequests: v.activeRequests,
+			QueuedRequests: v.queuedRequests,
+			NumParallel:    v.numParallel,
 		}
 
 		models = append(models, mr)

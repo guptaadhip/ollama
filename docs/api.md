@@ -1799,11 +1799,17 @@ A single JSON object will be returned.
         "quantization_level": "Q4_0"
       },
       "expires_at": "2024-06-04T14:38:31.83753-07:00",
-      "size_vram": 5137025024
+      "size_vram": 5137025024,
+      "active_requests": 1,
+      "queued_requests": 2,
+      "num_parallel": 1
     }
   ]
 }
 ```
+
+`active_requests` is the number of requests the model is serving, `queued_requests` the number waiting for one of
+its `num_parallel` slots. A client can use them to tell a queued request from a slow one.
 
 ## Generate Embedding
 

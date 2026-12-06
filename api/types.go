@@ -1098,6 +1098,13 @@ type ProcessModelResponse struct {
 	SizeVRAM      int64        `json:"size_vram"`
 	ContextLength int          `json:"context_length"`
 	Runner        string       `json:"runner,omitempty"`
+	// ActiveRequests is the number of requests the model is serving now.
+	ActiveRequests int `json:"active_requests"`
+	// QueuedRequests is the number of requests assigned to the model that
+	// are waiting for a free slot (more requests than NumParallel).
+	QueuedRequests int `json:"queued_requests"`
+	// NumParallel is how many requests the model serves at the same time.
+	NumParallel int `json:"num_parallel,omitempty"`
 }
 
 type TokenResponse struct {

@@ -1848,6 +1848,20 @@ type loadedModel struct {
 	sizeVRAM      int64
 	contextLength int
 	expiresAt     time.Time
+	// Requests holding the runner, split into those being served and those
+	// waiting for one of its numParallel slots.
+	activeRequests int
+	queuedRequests int
+	numParallel    int
+}
+
+// requestCounts splits the requests holding a runner (refCount) into the ones
+// it is serving and the ones queued behind them.
+func requestCounts(refCount uint, numParallel int) (active, queued int) {
+	ref := int(refCount)
+	slots := max(numParallel, 1)
+	active = min(ref, slots)
+	return active, ref - active
 }
 
 // loadedModels returns a snapshot of the currently loaded models for status
@@ -1878,6 +1892,8 @@ func (s *Scheduler) loadedModels() []loadedModel {
 			sizeVRAM:  int64(r.vramSize),
 			expiresAt: r.expiresAt,
 		}
+		lm.activeRequests, lm.queuedRequests = requestCounts(r.refCount, r.numParallel)
+		lm.numParallel = r.numParallel
 		if r.llama != nil {
 			lm.contextLength = r.llama.ContextLength()
 			total, vram := r.llama.MemorySize()

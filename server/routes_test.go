@@ -618,6 +618,55 @@ func TestPsHandlerUsesRunningManifestAndRunner(t *testing.T) {
 	}
 }
 
+func TestPsHandlerReportsRequestQueue(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	ref := withModel(&runnerRef{
+		totalSize:       1024,
+		vramSize:        1024,
+		expiresAt:       time.Now().Add(time.Hour),
+		sessionDuration: time.Hour,
+		numParallel:     1,
+	}, &Model{ShortName: "busy:latest", Digest: strings.Repeat("c", 64)})
+	ref.refCount = 3
+	s := Server{sched: &Scheduler{loaded: map[string]*runnerRef{"busy": ref}}}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/ps", nil)
+	s.PsHandler(c)
+
+	var resp api.ProcessResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Models) != 1 {
+		t.Fatalf("model count = %d, want 1", len(resp.Models))
+	}
+	m := resp.Models[0]
+	if m.ActiveRequests != 1 || m.QueuedRequests != 2 || m.NumParallel != 1 {
+		t.Fatalf("active/queued/parallel = %d/%d/%d, want 1/2/1", m.ActiveRequests, m.QueuedRequests, m.NumParallel)
+	}
+	if !strings.Contains(w.Body.String(), `"queued_requests":2`) {
+		t.Fatalf("body lacks queued_requests: %s", w.Body.String())
+	}
+}
+
+func TestRequestCounts(t *testing.T) {
+	for _, tc := range []struct {
+		ref            uint
+		parallel       int
+		active, queued int
+	}{
+		{0, 1, 0, 0}, {1, 1, 1, 0}, {3, 1, 1, 2}, {3, 4, 3, 0}, {6, 4, 4, 2}, {2, 0, 1, 1},
+	} {
+		a, q := requestCounts(tc.ref, tc.parallel)
+		if a != tc.active || q != tc.queued {
+			t.Errorf("requestCounts(%d, %d) = %d, %d; want %d, %d", tc.ref, tc.parallel, a, q, tc.active, tc.queued)
+		}
+	}
+}
+
 func TestNormalizeRunner(t *testing.T) {
 	tests := []struct {
 		name    string

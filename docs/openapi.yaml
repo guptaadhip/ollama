@@ -1678,6 +1678,15 @@ components:
         context_length:
           type: integer
           description: Context length for the running model
+        active_requests:
+          type: integer
+          description: Requests the model is serving now
+        queued_requests:
+          type: integer
+          description: Requests waiting for a free slot on the model
+        num_parallel:
+          type: integer
+          description: Requests the model serves at the same time
     PsResponse:
       type: object
       properties:
