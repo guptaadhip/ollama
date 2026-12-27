@@ -1,11 +1,13 @@
 package parsers
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -39,6 +41,7 @@ type Gemma4Parser struct {
 	state                 Gemma4ParserState
 	buffer                strings.Builder
 	tools                 []api.Tool
+	untaggedStarts        []string // "call:NAME{" for each tool
 	callIndex             int
 	hasThinkingSupport    bool
 	thinkingEnabled       bool // true when both model supports and user requested thinking
@@ -74,6 +77,10 @@ func (p *Gemma4Parser) PreservedTokens() []string {
 
 func (p *Gemma4Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
+	p.untaggedStarts = nil
+	for _, tool := range tools {
+		p.untaggedStarts = append(p.untaggedStarts, "call:"+tool.Function.Name+"{")
+	}
 	p.callIndex = 0
 
 	p.contentPrefill = lastMessage != nil && lastMessage.Role == "assistant" && lastMessage.Content != ""
@@ -187,11 +194,59 @@ func longestOverlap(bufStr string, tags ...string) int {
 	return maxOverlap
 }
 
+// untaggedCall finds a call to one of the tools that has no opening tag, which
+// gemma4:12b sometimes writes at the end of a thought. It returns -1 if there is
+// none or the text only mentions one. complete is false until the call has ended.
+func (p *Gemma4Parser) untaggedCall(s string, done bool) (start int, complete bool) {
+	for {
+		i := strings.Index(s[start:], "call:")
+		if i < 0 {
+			return -1, false
+		}
+		start += i
+		if slices.ContainsFunc(p.untaggedStarts, func(call string) bool { return strings.HasPrefix(s[start:], call) }) {
+			break
+		}
+		start++
+	}
+
+	end := gemma4ToolCallEnd(s[start:], done)
+	if end >= 0 {
+		s = s[:start+end]
+	}
+	call := s[start:]
+	if gemma4ToolCallStartRe.MatchString(s) || strings.Contains(call, gemma4ThinkingOpenTag) || strings.Contains(call, gemma4ThinkingCloseTag) {
+		return -1, false
+	}
+	if end < 0 {
+		return start, false
+	}
+	if _, err := parseGemma4ToolCall(call, p.tools); err != nil {
+		return -1, false
+	}
+	return start, true
+}
+
 func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	var events []gemma4Event
 	bufStr := p.buffer.String()
 	if bufStr == "" {
 		return events, false
+	}
+
+	pending := 0 // how much of the end may still turn into a tag or a call
+	if p.state == Gemma4CollectingContent || p.state == Gemma4CollectingThinking {
+		start, complete := p.untaggedCall(bufStr, done)
+		if complete {
+			// With its tag back, it is a call like any other.
+			p.buffer.Reset()
+			p.buffer.WriteString(bufStr[:start] + gemma4ToolCallOpenTag + bufStr[start:])
+			return events, true
+		}
+		pending = max(longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ThinkingCloseTag, gemma4ToolCallOpenTag), longestOverlap(bufStr, p.untaggedStarts...))
+		if start >= 0 {
+			pending = len(bufStr) - start
+		}
 	}
 
 	switch p.state {
@@ -202,6 +257,19 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			callAt = start[0]
 		}
 		thoughtAt := strings.Index(bufStr, gemma4ThinkingOpenTag)
+
+		// gemma4:e4b can close a thought it never opened. Show a paragraph
+		// break instead of the tag, once something follows it.
+		closeAt := strings.Index(bufStr, gemma4ThinkingCloseTag)
+		if closeAt >= 0 && (callAt < 0 || closeAt < callAt) && (thoughtAt < 0 || closeAt < thoughtAt) {
+			before, after := bufStr[:closeAt], bufStr[closeAt+len(gemma4ThinkingCloseTag):]
+			if after != "" || done {
+				p.buffer.Reset()
+				p.buffer.WriteString(strings.TrimRightFunc(before, unicode.IsSpace) + "\n\n" + strings.TrimLeftFunc(after, unicode.IsSpace))
+				return events, true
+			}
+		}
+
 		if thoughtAt >= 0 && (callAt < 0 || thoughtAt < callAt) {
 			contentBefore := bufStr[:thoughtAt]
 			remaining := bufStr[thoughtAt+len(gemma4ThinkingOpenTag):]
@@ -233,8 +301,8 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 		// Check for partial tag overlap
 		if !done {
-			if overlapLen := longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ToolCallOpenTag); overlapLen > 0 {
-				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
+			if pending > 0 {
+				beforePartialTag := bufStr[:len(bufStr)-pending]
 				trailingLen := trailingWhitespaceLen(beforePartialTag)
 				ambiguousStart := len(beforePartialTag) - trailingLen
 
@@ -275,10 +343,21 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			}
 		}
 
-		if strings.Contains(bufStr, gemma4ThinkingCloseTag) {
-			split := strings.SplitN(bufStr, gemma4ThinkingCloseTag, 2)
-			thinking := strings.TrimRightFunc(split[0], unicode.IsSpace)
-			remaining := strings.TrimLeftFunc(split[1], unicode.IsSpace)
+		// The reply can open its own thought: truncation dropped the turn that
+		// opened this one, or gemma4:12b opened it twice.
+		if strings.HasPrefix(bufStr, gemma4ThinkingOpenTag) {
+			p.state = Gemma4CollectingContent
+			return events, true
+		}
+
+		thinking, remaining, ended := strings.Cut(bufStr, gemma4ThinkingCloseTag)
+		remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+		// A call can start before the thought is closed, and ends it.
+		if call := gemma4ToolCallStartRe.FindStringIndex(thinking); call != nil {
+			thinking, remaining, ended = bufStr[:call[0]], bufStr[call[0]:], true
+		}
+		if ended {
+			thinking = strings.TrimRightFunc(thinking, unicode.IsSpace)
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -292,8 +371,8 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 		// Check for partial close tag
 		if !done {
-			if overlapLen := overlap(bufStr, gemma4ThinkingCloseTag); overlapLen > 0 {
-				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
+			if pending > 0 {
+				beforePartialTag := bufStr[:len(bufStr)-pending]
 				trailingLen := trailingWhitespaceLen(beforePartialTag)
 				ambiguousStart := len(beforePartialTag) - trailingLen
 
@@ -330,6 +409,15 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 	case Gemma4CollectingToolCall:
 		if idx := gemma4ToolCallEnd(bufStr, done); idx != -1 {
+			// A string the model forgot to close can run into the next call.
+			// If the two don't parse as one, end where that call starts.
+			if next := strings.Index(bufStr[:idx], gemma4ToolCallOpenTag); next != -1 {
+				end := strings.LastIndex(bufStr[:next], gemma4ToolCallCloseTag)
+				if _, err := parseGemma4ToolCall(bufStr[:idx], p.tools); err != nil && end != -1 {
+					idx = end
+				}
+			}
+
 			toolCallContent := bufStr[:idx]
 			remaining := bufStr[idx+len(gemma4ToolCallCloseTag):]
 			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
@@ -576,9 +664,7 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	addCandidate(argsStr, false)
-	if closed, ok := repairGemma4UnclosedObjectInArray(argsStr); ok {
-		addCandidate(closed, false)
-	}
+	addCandidate(repairGemma4MissingBrackets(argsStr), false)
 	if raw, ok := repairGemma4RawTerminalStringValue(argsStr, toolName, tools); ok {
 		addCandidate(raw, true)
 	}
@@ -586,35 +672,50 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	return candidates
 }
 
-// repairGemma4UnclosedObjectInArray adds the "}" the model left out when it
-// closes an array while an object inside it is still open:
+// repairGemma4MissingBrackets adds the "}" the model left out when it closes a
+// list around an open object, and the "]" it left out when it goes on to the next
+// argument:
 //
-//	{items:[{label:<|"|>a<|"|>]}  ->  {items:[{label:<|"|>a<|"|>}]}
-//
-// It fixes only the first occurrence.
-func repairGemma4UnclosedObjectInArray(s string) (string, bool) {
+//	{items:[{n:1]}         ->  {items:[{n:1}]}
+//	{items:[{n:1},path:2}  ->  {items:[{n:1}],path:2}
+func repairGemma4MissingBrackets(s string) string {
+	var sb strings.Builder
 	var open []byte // the '{' and '[' not yet closed, innermost last
 	for i := 0; i < len(s); i++ {
 		if end := gemma4StringEnd(s, i); end != -1 {
-			i = end - 1 // skip the string; brackets inside it don't count
+			sb.WriteString(s[i:end]) // brackets inside a string don't count
+			i = end - 1
 			continue
 		}
 
-		switch s[i] {
+		c := s[i]
+		if c == ']' && bytes.HasSuffix(open, []byte("[{")) {
+			sb.WriteByte('}')
+			open = open[:len(open)-1]
+		}
+		if (c == '}' || c == ',' && gemma4KeyFollows(s, i+1)) && bytes.HasSuffix(open, []byte("{[")) {
+			sb.WriteByte(']')
+			open = open[:len(open)-1]
+		}
+		sb.WriteByte(c)
+
+		switch c {
 		case '{', '[':
-			open = append(open, s[i])
+			open = append(open, c)
 		case '}', ']':
-			n := len(open)
-			if s[i] == ']' && n >= 2 && open[n-1] == '{' && open[n-2] == '[' {
-				return s[:i] + "}" + s[i:], true
-			}
-			if n == 0 {
-				return s, false
-			}
-			open = open[:n-1]
+			open = open[:max(0, len(open)-1)]
 		}
 	}
-	return s, false
+	return sb.String()
+}
+
+func gemma4KeyFollows(s string, i int) bool {
+	i = gemma4SkipSpace(s, i)
+	end := gemma4BareKeyEnd(s, i)
+	if i < len(s) && s[i] == '"' {
+		end = gemma4JSONQuotedStringEnd(s, i)
+	}
+	return end > i && end < len(s) && s[end] == ':'
 }
 
 // gemma4StringEnd returns the index just past the Gemma (<|"|>...<|"|>) or
@@ -634,15 +735,32 @@ func gemma4StringEnd(s string, i int) int {
 }
 
 // repairGemma4MissingStringDelimiter closes an unbalanced Gemma string marker.
-// When the value is immediately followed by a closing brace/bracket, the marker
-// is inserted before that structural close rather than after it.
+// When the value is immediately followed by the closing braces/brackets of the
+// objects and lists around it, the marker is inserted before them.
 func repairGemma4MissingStringDelimiter(s string) string {
 	if strings.Count(s, gemma4StringDelimiter)%2 == 0 {
 		return s
 	}
 
+	depth := 0 // objects and lists still open where the last string starts
+	for i := 0; i < len(s); i++ {
+		if end := gemma4StringEnd(s, i); end != -1 {
+			i = end - 1
+			continue
+		}
+		if strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+			break
+		}
+		switch s[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		}
+	}
+
 	insertAt := gemma4TrimRightSpaceIndex(s)
-	if insertAt > 0 && (s[insertAt-1] == '}' || s[insertAt-1] == ']') {
+	for ; depth > 0 && insertAt > 0 && (s[insertAt-1] == '}' || s[insertAt-1] == ']'); depth-- {
 		insertAt--
 	}
 
