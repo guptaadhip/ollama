@@ -1,11 +1,58 @@
 package server
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/model/parsers"
+	"github.com/ollama/ollama/types/model"
 )
+
+func TestGemma4ToolCallGrammar(t *testing.T) {
+	p := parsers.ParserForName("gemma4")
+	p.Init(nil, nil, nil)
+	if grammarForCompletion(p, nil) != "" {
+		t.Fatal("got a grammar without tools")
+	}
+	p.Init(api.Tools{{Type: "function", Function: api.ToolFunction{Name: "next"}}}, nil, nil)
+	if grammarForCompletion(p, []byte(`"json"`)) != "" {
+		t.Fatal("tool grammar overrides an explicit format")
+	}
+}
+
+func TestChatSendsGemma4ToolCallGrammar(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	mock := mockRunner{CompletionResponse: llm.CompletionResponse{Content: "ok", Done: true}}
+	s := newServerWithMockRunner(t, &mock)
+	createSafetensorsTestModel(t, "gemma", model.ConfigV2{
+		ModelFormat: "safetensors", Renderer: gemma4RendererSmall, Parser: "gemma4", Capabilities: []string{"completion", "tools", "thinking"},
+	}, nil)
+
+	for _, tools := range []api.Tools{nil, {{Type: "function", Function: api.ToolFunction{Name: "next"}}}} {
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model: "gemma",
+			Messages: []api.Message{
+				{Role: "user", Content: "Go on."},
+				{Role: "assistant", ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: "next"}}}},
+				{Role: "tool", Content: "ok"},
+			},
+			Tools:  tools,
+			Think:  &api.ThinkValue{Value: true},
+			Stream: new(false),
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		got := mock.CompletionRequest
+		if (got.Grammar != "") != (len(tools) > 0) {
+			t.Errorf("%d tools: sent grammar %q", len(tools), got.Grammar)
+		}
+	}
+}
 
 func TestResolveGemma4Renderer(t *testing.T) {
 	tests := []struct {

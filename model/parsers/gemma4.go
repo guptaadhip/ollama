@@ -216,6 +216,7 @@ func longestOverlap(bufStr string, tags ...string) int {
 // quoted reports whether a tag after s, the start of the buffer, is in Markdown
 // code: inline code, or the first thing in a code block. gemma4:e4b puts calls
 // there to show what they look like, and gemma4:12b the tag that opens a thought.
+// ToolCallGrammar has the same rule for calls.
 func (p *Gemma4Parser) quoted(s string) bool {
 	s = p.text.String() + s
 	line := strings.LastIndexByte(s, '\n') + 1
