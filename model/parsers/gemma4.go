@@ -37,9 +37,18 @@ const (
 // A letter right after the tag starts a call. Otherwise the tag is just text.
 var gemma4ToolCallStartRe = regexp.MustCompile(`<\|tool_call>[A-Za-z_]`)
 
+var (
+	gemma4ThoughtStartRe = regexp.MustCompile(regexp.QuoteMeta(gemma4ThinkingOpenTag))
+	gemma4ThoughtEndRe   = regexp.MustCompile(regexp.QuoteMeta(gemma4ThinkingCloseTag))
+)
+
+// The start of a code block, up to the first thing in it.
+var gemma4CodeBlockRe = regexp.MustCompile("^[ \t]*```[A-Za-z_]*\n[ \t]*$")
+
 type Gemma4Parser struct {
 	state                 Gemma4ParserState
 	buffer                strings.Builder
+	text                  strings.Builder // returned so far from the current thought or answer
 	tools                 []api.Tool
 	untaggedStarts        []string // "call:NAME{" for each tool
 	callIndex             int
@@ -173,10 +182,20 @@ func (p *Gemma4Parser) parseEvents(done bool) []gemma4Event {
 	keepLooping := true
 	for keepLooping {
 		var events []gemma4Event
+		state := p.state
 		events, keepLooping = p.eat(done)
-		if len(events) > 0 {
-			all = append(all, events...)
+		for _, event := range events {
+			switch event := event.(type) {
+			case gemma4EventContent:
+				p.text.WriteString(event.content)
+			case gemma4EventThinkingContent:
+				p.text.WriteString(event.content)
+			}
 		}
+		if p.state != state {
+			p.text.Reset()
+		}
+		all = append(all, events...)
 	}
 
 	return all
@@ -194,6 +213,39 @@ func longestOverlap(bufStr string, tags ...string) int {
 	return maxOverlap
 }
 
+// quoted reports whether a tag after s, the start of the buffer, is in Markdown
+// code: inline code, or the first thing in a code block. gemma4:e4b puts calls
+// there to show what they look like, and gemma4:12b the tag that opens a thought.
+func (p *Gemma4Parser) quoted(s string) bool {
+	s = p.text.String() + s
+	line := strings.LastIndexByte(s, '\n') + 1
+	if line > 0 && gemma4CodeBlockRe.MatchString(s[strings.LastIndexByte(s[:line-1], '\n')+1:]) {
+		return true
+	}
+
+	// Inline code ends with its line. After anything but a space, "(" or "*", a
+	// backtick closes code from an earlier line.
+	open, prev := false, ' '
+	for _, r := range s[line:] {
+		if r == '`' {
+			open = !open && strings.ContainsRune(" \t(*", prev)
+		}
+		prev = r
+	}
+	return open
+}
+
+// indexUnquoted returns the start of the first tag in s that isn't quoted, or -1.
+// s is the start of the buffer.
+func (p *Gemma4Parser) indexUnquoted(s string, tag *regexp.Regexp) int {
+	for _, at := range tag.FindAllStringIndex(s, -1) {
+		if !p.quoted(s[:at[0]]) {
+			return at[0]
+		}
+	}
+	return -1
+}
+
 // untaggedCall finds a call to one of the tools that has no opening tag, which
 // gemma4:12b sometimes writes at the end of a thought. It returns -1 if there is
 // none or the text only mentions one. complete is false until the call has ended.
@@ -204,7 +256,9 @@ func (p *Gemma4Parser) untaggedCall(s string, done bool) (start int, complete bo
 			return -1, false
 		}
 		start += i
-		if slices.ContainsFunc(p.untaggedStarts, func(call string) bool { return strings.HasPrefix(s[start:], call) }) {
+		// A tag right before it has already been taken as text.
+		named := slices.ContainsFunc(p.untaggedStarts, func(call string) bool { return strings.HasPrefix(s[start:], call) })
+		if named && !p.quoted(s[:start]) && !strings.HasSuffix(p.text.String()+s[:start], gemma4ToolCallOpenTag) {
 			break
 		}
 		start++
@@ -215,7 +269,7 @@ func (p *Gemma4Parser) untaggedCall(s string, done bool) (start int, complete bo
 		s = s[:start+end]
 	}
 	call := s[start:]
-	if gemma4ToolCallStartRe.MatchString(s) || strings.Contains(call, gemma4ThinkingOpenTag) || strings.Contains(call, gemma4ThinkingCloseTag) {
+	if p.indexUnquoted(s, gemma4ToolCallStartRe) >= 0 || strings.Contains(call, gemma4ThinkingOpenTag) || strings.Contains(call, gemma4ThinkingCloseTag) {
 		return -1, false
 	}
 	if end < 0 {
@@ -252,15 +306,12 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	switch p.state {
 	case Gemma4CollectingContent:
 		// A channel marker inside a tool argument belongs to the call.
-		callAt := -1
-		if start := gemma4ToolCallStartRe.FindStringIndex(bufStr); start != nil {
-			callAt = start[0]
-		}
-		thoughtAt := strings.Index(bufStr, gemma4ThinkingOpenTag)
+		callAt := p.indexUnquoted(bufStr, gemma4ToolCallStartRe)
+		thoughtAt := p.indexUnquoted(bufStr, gemma4ThoughtStartRe)
 
 		// gemma4:e4b can close a thought it never opened. Show a paragraph
 		// break instead of the tag, once something follows it.
-		closeAt := strings.Index(bufStr, gemma4ThinkingCloseTag)
+		closeAt := p.indexUnquoted(bufStr, gemma4ThoughtEndRe)
 		if closeAt >= 0 && (callAt < 0 || closeAt < callAt) && (thoughtAt < 0 || closeAt < thoughtAt) {
 			before, after := bufStr[:closeAt], bufStr[closeAt+len(gemma4ThinkingCloseTag):]
 			if after != "" || done {
@@ -345,7 +396,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 		// The reply can open its own thought: truncation dropped the turn that
 		// opened this one, or gemma4:12b opened it twice.
-		if strings.HasPrefix(bufStr, gemma4ThinkingOpenTag) {
+		if strings.HasPrefix(bufStr, gemma4ThinkingOpenTag) && !p.quoted("") {
 			p.state = Gemma4CollectingContent
 			return events, true
 		}
@@ -353,8 +404,8 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		thinking, remaining, ended := strings.Cut(bufStr, gemma4ThinkingCloseTag)
 		remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
 		// A call can start before the thought is closed, and ends it.
-		if call := gemma4ToolCallStartRe.FindStringIndex(thinking); call != nil {
-			thinking, remaining, ended = bufStr[:call[0]], bufStr[call[0]:], true
+		if call := p.indexUnquoted(thinking, gemma4ToolCallStartRe); call >= 0 {
+			thinking, remaining, ended = bufStr[:call], bufStr[call:], true
 		}
 		if ended {
 			thinking = strings.TrimRightFunc(thinking, unicode.IsSpace)

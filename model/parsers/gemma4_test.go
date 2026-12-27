@@ -591,6 +591,75 @@ func TestGemma4ParserCallWithoutTag(t *testing.T) {
 	}
 }
 
+// gemma4:e4b shows calls in Markdown code when it explains them.
+func TestGemma4ParserQuotedCalls(t *testing.T) {
+	tests := []struct {
+		before string
+		quoted bool
+	}{
+		{"Write `", true},
+		{"To call `record`, write `", true},
+		{"(`", true},
+		{"**`", true},
+		{"Like this:\n```\n", true},
+		{"1. Like this:\n   ```json\n   ", true},
+		{"Run `go test`", false},
+		{"Rename it to `record(`", false},
+		{"Run `cat <<EOF\n1\nEOF`", false},
+		{"A stray ` here.\n", false},
+		{"```go\nx := 1\n```", false},
+		{"```go\nx := 1\n```\n\n", false},
+	}
+	for _, tt := range tests {
+		for _, call := range []string{"<|tool_call>call:record{}<tool_call|>", "call:record{}<tool_call|>"} {
+			for _, role := range []string{"user", "tool"} { // after a tool result, the reply starts in a thought
+				for _, size := range []int{1, 1000} {
+					p := &Gemma4Parser{hasThinkingSupport: true}
+					p.Init([]api.Tool{{Function: api.ToolFunction{Name: "record"}}}, &api.Message{Role: role}, &api.ThinkValue{Value: true})
+					input := tt.before + call + "`."
+					var text string
+					var calls int
+					for i := 0; i < len(input); i += size {
+						end := min(i+size, len(input))
+						content, thinking, chunk, err := p.Add(input[i:end], end == len(input))
+						if err != nil {
+							t.Fatalf("%q: %v", input, err)
+						}
+						text += thinking + content
+						calls += len(chunk)
+					}
+					if quoted := calls == 0 && text == input; quoted != tt.quoted || !quoted && calls != 1 {
+						t.Errorf("%q after a %s message, chunk size %d: text %q, %d calls", input, role, size, text, calls)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestGemma4ParserQuotedThoughtTag(t *testing.T) {
+	const thought = "Explain the `<|channel>` tag."
+	const answer = "`<|channel>` opens a thought and `<channel|>` ends it:\n```\n<|channel>thought\nHm.\n```"
+	const input = "<|channel>thought\n" + thought + "<channel|>" + answer
+	for _, size := range []int{1, len(input)} {
+		p := &Gemma4Parser{hasThinkingSupport: true}
+		p.Init(nil, nil, &api.ThinkValue{Value: true})
+		var content, thinking string
+		for i := 0; i < len(input); i += size {
+			end := min(i+size, len(input))
+			c, th, _, err := p.Add(input[i:end], end == len(input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			content += c
+			thinking += th
+		}
+		if content != answer || thinking != thought {
+			t.Errorf("chunk size %d: content %q, thinking %q", size, content, thinking)
+		}
+	}
+}
+
 func TestGemma4Parser_Streaming(t *testing.T) {
 	parser := &Gemma4Parser{hasThinkingSupport: true}
 	parser.Init(nil, nil, &api.ThinkValue{Value: true})
