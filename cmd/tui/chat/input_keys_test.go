@@ -3,7 +3,6 @@ package chat
 import (
 	"os"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -77,67 +76,17 @@ func TestKittyKeyInput(t *testing.T) {
 	}
 }
 
-func TestKittyKeyboardLifecycle(t *testing.T) {
+func TestKittyTerminal(t *testing.T) {
 	t.Setenv("TERM", "xterm-kitty")
 	t.Setenv("KITTY_WINDOW_ID", "1")
 	t.Setenv("TMUX", "")
 	t.Setenv("STY", "")
-	out, err := os.CreateTemp(t.TempDir(), "terminal")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Close()
-	o := inlineOutput{File: out, kitty: kittyTerminal()}
-	// Bubble Tea releases the keyboard before exiting the alternate screen,
-	// then restores the screen before the keyboard after an external editor.
-	for _, seq := range []string{
-		ansi.SetBracketedPasteMode, ansi.SetAltScreenSaveCursorMode,
-		ansi.ResetBracketedPasteMode, ansi.ResetAltScreenSaveCursorMode,
-		ansi.SetAltScreenSaveCursorMode, ansi.SetBracketedPasteMode,
-		ansi.ResetAltScreenSaveCursorMode, ansi.ResetBracketedPasteMode,
-	} {
-		if _, err := o.WriteString(seq); err != nil {
-			t.Fatal(err)
-		}
-	}
-	data, err := os.ReadFile(out.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	push := ansi.PushKittyKeyboard(ansi.KittyDisambiguateEscapeCodes)
-	pop := ansi.PopKittyKeyboard(1)
-	got := strings.ReplaceAll(string(data), ansi.EraseEntireLine, "")
-	want := ansi.SetBracketedPasteMode + push + pop + ansi.SetAltScreenSaveCursorMode + push +
-		ansi.ResetBracketedPasteMode + pop + ansi.ResetAltScreenSaveCursorMode +
-		ansi.SetAltScreenSaveCursorMode + ansi.SetBracketedPasteMode + push +
-		pop + ansi.ResetAltScreenSaveCursorMode + push + ansi.ResetBracketedPasteMode + pop
-	if got != want {
-		t.Fatalf("keyboard lifecycle = %q, want %q", got, want)
+	if !kittyTerminal() {
+		t.Fatal("missed Kitty")
 	}
 	t.Setenv("TMUX", "session")
 	if kittyTerminal() {
 		t.Fatal("inherited Kitty environment overrode tmux")
-	}
-}
-
-func TestShorterViewKeepsItsLastRow(t *testing.T) {
-	out, err := os.CreateTemp(t.TempDir(), "terminal")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Close()
-	o := inlineOutput{File: out}
-	// What Bubble Tea sends when three rows become two and neither changed.
-	if _, err := o.Write([]byte("\n" + ansi.EraseScreenBelow + "\r")); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(out.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	below := "\n\n" + ansi.EraseScreenBelow + ansi.CursorUp(1)
-	if got := string(data); !strings.Contains(got, below) || !strings.HasSuffix(got, ansi.CursorUp(1)) || o.rewind != ansi.CursorUp(1) {
-		t.Fatalf("wrote %q, rewinds %q", got, o.rewind)
 	}
 }
 
@@ -161,5 +110,22 @@ func TestColorAnswersAreNotTyped(t *testing.T) {
 		if c := (<-got).(terminalColors); !c.dark() || !c.named || in.waiting() {
 			t.Fatalf("cut at %d: colors %+v", cut, c)
 		}
+	}
+}
+
+// An answer about the cursor would be typed into the shell if the chat left first.
+func TestLeaveWaitsForTheCursorAnswer(t *testing.T) {
+	m := &chatModel{input: &keyInput{}, located: time.Now()}
+	m.input.send = func(tea.Msg) {}
+	m.input.places.Store(1)
+	if m.leave(tea.Quit)().(tea.Msg) == tea.Quit() {
+		t.Fatal("left with an answer on its way")
+	}
+	buf := []byte("\x1b[8;24;80t\x1b[12;1Rq")
+	if got := string(buf[:m.input.translate(buf)]); got != "q" {
+		t.Fatalf("typed %q", got)
+	}
+	if m.leave(tea.Quit)() != tea.Quit() {
+		t.Fatal("still waiting after the answer")
 	}
 }

@@ -3,7 +3,9 @@ package chat
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
+	"golang.org/x/term"
 )
 
 type Preferences struct {
@@ -73,7 +76,7 @@ type Load []api.Message
 
 func (messages Load) apply(m *chatModel) tea.Cmd {
 	m.loadTranscript(messages)
-	return m.transcript.print()
+	return nil
 }
 
 type Clear struct{}
@@ -82,7 +85,7 @@ func (Clear) apply(m *chatModel) tea.Cmd {
 	m.transcript.load(nil, m.state.WordWrap, m.header())
 	m.transcript.below, m.transcript.wipe = m.layout.height, true
 	m.sent, m.back = nil, goingBack{}
-	return m.transcript.print()
+	return nil
 }
 
 // Execute runs on a worker. The UI owns the terminal and serializes commands,
@@ -108,10 +111,11 @@ type chatModel struct {
 	sentID           int
 	back             goingBack
 	input            *keyInput
-	output           *inlineOutput
+	screen           *screen
+	measure          func() tea.Msg // the size of the window now
+	located          time.Time      // when the terminal was last asked where its cursor is
 	colors           terminalColors
 	watching         watching
-	sized            bool
 	pendingEffort    string
 	pendingAccount   accountMsg
 	allocation       *allocationRequest
@@ -131,36 +135,102 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 	}
 	m.transcript.size = m.layout
 	m.transcript.show.thinking = !state.HideThinking
+	m.transcript.wrapsBands = os.Getenv("TERM") == "xterm-ghostty"
 	m.colors = readColors()
 	m.loadTranscript(initial, m.header())
-	fmt.Print(saveTitle)
-	defer fmt.Print(restoreTitle)
-	m.output, m.watching.dark = &inlineOutput{File: os.Stdout}, systemDark()
-	options := []tea.ProgramOption{tea.WithOutput(m.output), tea.WithContext(ctx), tea.WithoutSignalHandler()}
+
+	options := []tea.ProgramOption{tea.WithoutRenderer(), tea.WithContext(ctx), tea.WithoutSignalHandler()}
 	if interactiveTerminal() {
-		m.output.kitty = kittyTerminal()
-		m.input = &keyInput{File: os.Stdin, kitty: m.output.kitty}
-		options = append(options, tea.WithInput(m.input), tea.WithReportFocus())
+		m.input = &keyInput{File: os.Stdin, kitty: kittyTerminal()}
+		options = append(options, tea.WithInput(m.input))
 	}
 	p := tea.NewProgram(m, options...)
+	m.screen, m.measure = newScreen(os.Stdout, 80, 24, func() { p.Send(frameMsg{}) }), terminalSize
+	m.screen.title = "ollama - " + tui.TerminalText(filepath.Base(shortPath(m.state.Dir)))
 	if m.input != nil {
 		m.input.send = p.Send
+		m.screen.focus, m.screen.kitty, m.screen.atEnd = true, m.input.kitty, m.input.kitty
+		go watchTheme(ctx, func() { p.Send(themeMsg{}) })
 	}
+
+	ended := make(chan os.Signal, 1)
+	signal.Notify(ended, endSignals...)
+	defer signal.Stop(ended)
+	go func() {
+		select {
+		case sig := <-ended:
+			signal.Reset(sig) // A second one doesn't wait.
+			ended <- sig
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	if err := m.screen.acquire(); err != nil {
+		return err
+	}
+	defer m.screen.release()
+	m.Update(terminalSize())
+	watchSize(func() { p.Send(terminalSize()) })
 	_, err := p.Run()
+	m.letGo()
+	select {
+	case sig := <-ended:
+		endBy(sig)
+	default:
+	}
 	return err
 }
 
-// Some terminals keep a stack of titles. In the others, an empty one brings back
-// their own.
-const (
-	saveTitle    = "\x1b[22;0t"
-	restoreTitle = "\x1b]0;\a\x1b[23;0t"
-)
+// frameMsg comes when a frame that had to wait can be drawn.
+type frameMsg struct{}
 
-// title names the tab by its folder.
-func (m *chatModel) title() tea.Cmd {
-	return tea.SetWindowTitle("ollama - " + tui.TerminalText(filepath.Base(shortPath(m.state.Dir))))
+func terminalSize() tea.Msg {
+	if width, height, err := term.GetSize(int(os.Stdout.Fd())); err == nil && width > 0 {
+		return tea.WindowSizeMsg{Width: width, Height: height}
+	}
+	return nil
 }
+
+func interactiveTerminal() bool {
+	return runtime.GOOS != "windows" && term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
+func kittyTerminal() bool {
+	// Multiplexers inherit KITTY_WINDOW_ID but negotiate keys themselves.
+	return os.Getenv("TMUX") == "" && os.Getenv("STY") == "" &&
+		(os.Getenv("TERM") == "xterm-kitty" || os.Getenv("KITTY_WINDOW_ID") != "")
+}
+
+// letGo gives the terminal back, with everything that's finished on it.
+func (m *chatModel) letGo() {
+	m.transcript.print()
+	m.screen.do(m.transcript.take()...)
+	m.screen.release()
+}
+
+// handOff gives the terminal to run, which blocks, and takes it back.
+func (m *chatModel) handOff(run func() error, then func(error) tea.Msg) tea.Cmd {
+	return tea.Exec(handedOff{m, run}, then)
+}
+
+type handedOff struct {
+	m   *chatModel
+	run func() error
+}
+
+func (h handedOff) Run() error {
+	h.m.letGo()
+	err := h.run()
+	if again := h.m.screen.acquire(); err == nil {
+		err = again
+	}
+	return err
+}
+
+func (handedOff) SetStdin(io.Reader)  {}
+func (handedOff) SetStdout(io.Writer) {}
+func (handedOff) SetStderr(io.Writer) {}
 
 // --hidethinking hides reasoning in the transcript and preview while preserving the model history.
 func (s State) displayMessages(messages []api.Message) []api.Message {
@@ -187,14 +257,14 @@ func (m *chatModel) Init() tea.Cmd {
 		account = func() tea.Msg { return accountMsg(discover(m.ctx)) }
 		m.state.DiscoverAccount = nil
 	}
-	return tea.Batch(m.title(), account, m.refreshAllocation(m.state.InitialAllocation), m.watchColors())
+	return tea.Batch(account, m.refreshAllocation(m.state.InitialAllocation))
 }
 
 type accountMsg func() SessionState
 
 // resizedMsg comes once a window has stopped changing. What was printed wraps
 // again then, rather than at every step of a drag.
-type resizedMsg int
+type resizedMsg layout
 
 const resizeTakes = 150 * time.Millisecond
 
@@ -236,7 +306,7 @@ func (m *chatModel) start(in Input) tea.Cmd {
 		m.transcript.live.status = "Working…"
 	}
 	m.transcript.tally, m.transcript.live.since = tally{}, time.Now()
-	m.turn = startTurn(m.ctx, m.exec, in)
+	m.turn = startTurn(m.ctx, m.exec, in, m.screen.onPanic)
 	if before != nil {
 		return tea.Batch(m.turn.tick(), tea.Sequence(before, m.turn.wait()))
 	}
@@ -254,7 +324,12 @@ type noticeOver struct {
 // confirm shows a notice that goes away by itself.
 func (m *chatModel) confirm(text string) { m.notice, m.passing = text, true }
 
+func (m *chatModel) View() string { return "" } // The screen draws, not Bubble Tea.
+
 func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.screen != nil {
+		defer m.screen.onPanic()
+	}
 	_, cmd := m.update(msg)
 	if m.passing {
 		// Started here, the timer can't hold up commands that run one by one.
@@ -263,7 +338,32 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		over := noticeOver{m.passed, m.notice}
 		cmd = tea.Batch(cmd, tea.Tick(noticeTakes, func(time.Time) tea.Msg { return over }))
 	}
+	if m.screen == nil {
+		return m, cmd
+	}
+	if _, typed := msg.(tea.KeyMsg); m.screen.ready(typed) {
+		cmd = tea.Batch(cmd, m.draw())
+	}
 	return m, cmd
+}
+
+// draw looks at the size itself. The news of a change can come after a frame that
+// moves around rows the terminal has already wrapped again.
+func (m *chatModel) draw() (cmd tea.Cmd) {
+	if size, ok := m.measure().(tea.WindowSizeMsg); ok && (size.Width != m.screen.width || size.Height != m.screen.height) {
+		_, cmd = m.update(size)
+	}
+	rows := m.frame()
+	m.screen.do(m.transcript.take()...)
+	asks := m.screen.locate && !m.transcript.reading() && m.transcript.history == nil
+	if asks {
+		m.input.places.Add(1)
+		m.located = time.Now()
+	}
+	if m.screen.draw(rows); asks {
+		m.transcript.asked(m.screen.back)
+	}
+	return cmd
 }
 
 func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -287,44 +387,52 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		before := m.layout.width
 		m.layout = newLayout(v.Width, v.Height)
 		m.transcript.size = m.layout
-		m.transcript.narrowed(before)
-		var settled tea.Cmd
-		if m.sized && before != m.layout.width && m.transcript.done > 0 {
-			width := m.layout.width
-			settled = tea.Tick(resizeTakes, func(time.Time) tea.Msg { return resizedMsg(width) })
+		m.transcript.live.reached = 0
+		if m.screen != nil {
+			m.screen.resize(v.Width, v.Height)
 		}
-		m.sized = true
+		m.transcript.lost()
 		if m.transcript.history != nil {
 			m.layoutHistory()
-			return m, settled
 		}
-		return m, tea.Batch(settled, tea.Sequence(m.transcript.print(), m.transcript.reflow(m.state, m.layout)))
+		if size := m.layout; m.transcript.done > 0 {
+			m.transcript.resized = m.transcript.resized || size.width != before
+			return m, tea.Tick(resizeTakes, func(time.Time) tea.Msg { return resizedMsg(size) })
+		}
 	case resizedMsg:
-		if int(v) == m.layout.width {
-			m.transcript.stale, m.transcript.resized = true, true
-			return m, m.transcript.print()
+		if layout(v) != m.layout {
+			return m, nil
+		}
+		if m.input != nil {
+			m.screen.locate = true
+		} else if row, ok := m.screen.cursorRow(); ok {
+			m.screen.settling = false
+			m.transcript.asked(m.screen.back)
+			m.transcript.found(row)
+		}
+	case placeMsg:
+		if v.width == 0 || v.width == m.screen.width && v.height == m.screen.height {
+			m.screen.settling = false
+			m.transcript.found(v.row)
 		}
 	case tea.MouseMsg:
 		m.scrollWheel(v)
 	case tea.FocusMsg:
-		m.watching.away = false
-		if m.input != nil && !m.input.waiting() {
-			m.input.asked.Store(0)
-		}
-		return m, m.checkColors()
-	case tea.BlurMsg:
-		m.watching.away = true
+		m.askForColors()
+	case themeMsg:
+		m.watching.changed = time.Now()
+		return m, m.followTheme()
 	case colorTick:
-		return m, tea.Batch(m.checkColors(), m.watchColors())
+		return m, m.followTheme()
 	case terminalColors:
-		return m, m.recolor(v)
+		m.recolor(v)
 	case tea.KeyMsg:
 		return m, m.key(v)
 	case api.ChatRequest:
-		print := m.replaceSent()
+		m.replaceSent()
 		m.turn.request = &v
 		if m.turn.ctx.Err() != nil {
-			return m, tea.Sequence(print, m.turn.wait())
+			return m, m.turn.wait()
 		}
 		m.transcript.tally, m.transcript.live.since = tally{}, time.Now()
 		m.transcript.live.status = "Working…"
@@ -333,7 +441,7 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.transcript.live.reading = m.unread(v)
 		m.wait()
-		return m, tea.Sequence(print, m.turn.wait())
+		return m, m.turn.wait()
 	case turnTick:
 		if v.turn == m.turn && m.turn != nil && m.turn.ctx.Err() == nil {
 			m.transcript.tally.roll()
@@ -354,11 +462,11 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.ask()
 	case streamFrame: // thinking or words
 		m.answered = m.state.Model
-		print := m.transcript.event(v.delta, m.state, m.layout)
+		m.transcript.event(v.delta, m.state)
 		if v.next != nil {
-			return m, tea.Sequence(print, func() tea.Msg { return v.next })
+			return m, func() tea.Msg { return v.next }
 		}
-		return m, tea.Sequence(print, m.turn.wait())
+		return m, m.turn.wait()
 	case agent.Event:
 		switch v.Payload.(type) {
 		case *agent.Compacted:
@@ -369,7 +477,8 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case *agent.ThinkingDelta, *agent.MessageDelta, *agent.ToolCallDetected:
 			m.answered = m.state.Model
 		}
-		return m, tea.Sequence(m.transcript.event(v, m.state, m.layout), m.turn.wait())
+		m.transcript.event(v, m.state)
+		return m, m.turn.wait()
 	case doneMsg:
 		m.turn.cancel()
 		if m.state.Model != v.reply.State.Model {
@@ -383,12 +492,13 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.overlay.approval, m.asking = nil, nil
 		m.notice = ""
-		var closeViewer, action tea.Cmd
-		if v.err == nil && v.reply.Action != nil {
-			closeViewer = m.transcript.closeReader()
+		act := v.err == nil && v.reply.Action != nil
+		if act {
+			m.transcript.closeReader()
 		}
-		finish := m.transcript.finish(v.reply.Text, v.err, m.state, m.layout)
-		if v.err == nil && v.reply.Action != nil {
+		m.transcript.finish(v.reply.Text, v.err, m.state)
+		var action tea.Cmd
+		if act {
 			action = v.reply.Action.apply(m)
 		}
 		if v.err != nil && len(m.queued) > 0 {
@@ -399,17 +509,17 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.back, m.composer.draft = goingBack{on: true, at: r.at}, r.draft
 			} else {
 				m.composer.dropped = r.draft
-				finish = tea.Sequence(finish, m.leaveBack())
+				m.leaveBack()
 			}
 		}
 		m.turn = nil
 		if m.quitting {
-			return m, tea.Sequence(closeViewer, finish, m.leave(tea.Quit))
+			return m, m.leave(tea.Quit)
 		}
 		if len(m.queued) > 0 {
-			return m, tea.Sequence(closeViewer, finish, action, m.sendQueued())
+			return m, tea.Sequence(action, m.sendQueued())
 		}
-		return m, tea.Batch(tea.Sequence(closeViewer, finish, action), m.refreshAllocation(v.reply.RefreshAllocation))
+		return m, tea.Batch(action, m.refreshAllocation(v.reply.RefreshAllocation))
 	case pickerItemsMsg:
 		if v.picker == m.overlay.picker {
 			if v.err != nil {
@@ -426,7 +536,7 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.composer.replace(v.text)
 		}
-		return m, m.title()
+		return m, terminalSize
 	case imageMsg:
 		if !m.composer.finishPaste(v) {
 			return m, nil
@@ -438,10 +548,10 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case filesMsg:
 		m.composer.listedFiles(v)
-	case tea.ResumeMsg:
+	case resumedMsg:
 		m.watching.leaving = false
 		m.transcript.leftScreen()
-		return m, m.title()
+		return m, terminalSize
 	case chatClipboardCopiedMsg:
 		m.confirm(fmt.Sprintf("Copied %d characters", v.chars))
 	case chatClipboardErrorMsg:
@@ -495,7 +605,8 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 	if page := m.transcript.page; page != nil {
 		switch k.Type {
 		case tea.KeyEsc, tea.KeyCtrlC, tea.KeyEnter:
-			return m.transcript.closeReader()
+			m.transcript.closeReader()
+			return nil
 		}
 		page.key(k, m.layout)
 		return nil
@@ -545,7 +656,7 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 			if key == "ctrl+c" {
 				m.composer.drop()
 				m.notice = ""
-				return m.leaveBack()
+				m.leaveBack()
 			}
 			return nil
 		}
@@ -559,7 +670,8 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		switch {
 		case m.back.on:
 			m.composer.reset()
-			return m.leaveBack()
+			m.leaveBack()
+			return nil
 		case !typed && len(m.sent) == 0:
 			return nil
 		case !k.Alt && m.armedKey != key:
@@ -571,12 +683,13 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		}
 		m.armedKey, m.notice = "", ""
 		if !typed {
-			return m.goBack(len(m.sent) - 1)
+			m.goBack(len(m.sent) - 1)
+			return nil
 		}
 		m.composer.drop()
 	case "ctrl+l":
 		m.transcript.leftScreen()
-		return tea.ClearScreen
+		m.transcript.wipe, m.transcript.below = true, m.layout.height
 	case "ctrl+r":
 		return m.dispatch(Input{Text: "/model"}, false)
 	case "ctrl+g":
@@ -596,7 +709,7 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		if runtime.GOOS == "windows" {
 			return nil // It has nothing to come back with.
 		}
-		return tea.Sequence(tea.SetWindowTitle(""), m.leave(tea.Suspend))
+		return m.leave(m.handOff(suspend, func(error) tea.Msg { return resumedMsg{} }))
 	case "enter":
 		return m.submit()
 	default:
@@ -607,7 +720,8 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 			if m.composer.moveCompletion(m.state, delta) || m.composer.moveInputCursorVertical(delta) {
 				return nil
 			}
-			return m.moveBack(delta)
+			m.moveBack(delta)
+			return nil
 		}
 		if err := m.composer.edit(k, m.state); err != nil {
 			m.notice = err.Error()
@@ -630,7 +744,10 @@ const (
 	answerAfter = 400 * time.Millisecond
 )
 
-type askMsg struct{}
+type (
+	askMsg     struct{}
+	resumedMsg struct{}
+)
 
 // ask shows a question once the person stops typing. A key meant for the prompt
 // must never answer it.
@@ -641,10 +758,10 @@ func (m *chatModel) ask() tea.Cmd {
 	if wait := typingPause - time.Since(m.typed); wait > 0 || m.overlay.picker != nil {
 		return tea.Tick(max(wait, 100*time.Millisecond), func(time.Time) tea.Msg { return askMsg{} })
 	}
-	closeViewer := m.transcript.closeReader()
+	m.transcript.closeReader()
 	m.overlay = overlay{approval: newApprovalPrompt(*m.asking), asked: time.Now()}
 	m.asking = nil
-	return closeViewer
+	return nil
 }
 
 func (m *chatModel) submit() tea.Cmd {

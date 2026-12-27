@@ -13,9 +13,11 @@ import (
 // Everything else lines up with the words on it.
 const gutter = 2
 
-// bandEnd closes a band. Bubble Tea clears the rest of every row after it, which
-// would cut the band short, so inlineOutput takes that out.
+// bandEnd closes a band. The screen doesn't clear the rest of a row that ends with
+// it, or the band would be cut short.
 const bandEnd = "\x1b[0;0m"
+
+func isBand(row string) bool { return strings.HasSuffix(row, bandEnd) }
 
 // banded puts whole rows on the band. A terminal without grays gets a caret
 // instead.

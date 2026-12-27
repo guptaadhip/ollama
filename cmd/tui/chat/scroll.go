@@ -17,18 +17,22 @@ type showing struct{ output, thinking bool }
 // A block is one printed piece of the conversation. It keeps what it was made
 // from, so a toggle can redraw it in place.
 type block struct {
-	text  []string // fixed rows
-	make  func(width int) string
-	steps []chatEntry // reads and searches in a row, with the thinking between them
-	step  *chatEntry
+	text   []string // fixed rows
+	rowsOf func() []string
+	make   func(width int) string
+	steps  []chatEntry // reads and searches in a row, with the thinking between them
+	step   *chatEntry
 
 	edge    bool    // starts at the left edge, not in the text column
 	joins   bool    // sits right under the block before it, or the shell
 	section bool    // starts a new part of an answer, two rows down
 	past    bool    // above what the shell has written since
 	gone    bool    // leaves the conversation when an earlier message is sent again
+	cut     bool    // its top scrolled away before the window changed size
+	over    int     // letters in that part
 	shown   showing // the settings that produced printed
 	printed []string
+	wide    int // the window when it was printed, if its bands wrap like text
 }
 
 func (b *block) render(width int, show showing) []string {
@@ -40,6 +44,8 @@ func (b *block) render(width int, show showing) []string {
 
 func (b *block) rows(width int, show showing) []string {
 	switch {
+	case b.rowsOf != nil:
+		return b.rowsOf()
 	case b.make != nil:
 		if text := strings.Trim(b.make(width), "\n"); text != "" {
 			return strings.Split(text, "\n")
@@ -76,13 +82,35 @@ func (b *block) changed(show showing) bool {
 // height counts terminal rows, including any the terminal wrapped itself.
 func (b *block) height(width int) (rows int) {
 	for _, line := range b.printed {
-		rows += rowHeight(line, width)
+		rows += b.rowHeight(line, width)
 	}
 	return rows
 }
 
+func (b *block) rowHeight(line string, width int) int {
+	if b.wide > 0 && isBand(line) {
+		line = strings.Repeat(" ", b.wide)
+	}
+	return rowHeight(line, width)
+}
+
+// fits is how many rows of the screen the last lines of the block take. A line
+// that is partly in the scrollback can't be replaced: the terminal would still
+// join what's written there to the rest.
+func (b *block) fits(room, width int) (lines, rows int) {
+	for _, line := range slices.Backward(b.printed) {
+		height := b.rowHeight(line, width)
+		if rows+height > room {
+			break
+		}
+		lines, rows = lines+1, rows+height
+	}
+	return lines, rows
+}
+
 func rowHeight(line string, width int) int {
-	return max(1, (ansi.StringWidth(line)+width-1)/max(1, width))
+	rows, _ := rowSize(line, width)
+	return rows
 }
 
 // layOut renders one block with the blank row above it. One-line steps sit
@@ -90,6 +118,9 @@ func rowHeight(line string, width int) int {
 func (m *transcript) layOut(i int) []string {
 	b := &m.blocks[i]
 	rows := b.render(m.size.width, m.show)
+	if b.changed(m.show) {
+		b.cut, b.over = false, 0
+	}
 	b.printed, b.shown = nil, m.show
 	if len(rows) == 0 {
 		return nil
@@ -104,14 +135,22 @@ func (m *transcript) layOut(i int) []string {
 	if gap {
 		rows = append(b.above(), rows...)
 	}
-	b.printed = rows
+	if b.cut {
+		rows = after(rows, b.over, b.edge)
+	}
+	for i, row := range rows {
+		rows[i] = strings.TrimRight(row, " ") // Terminals disagree on whether to wrap those too.
+	}
+	if b.printed, b.wide = rows, 0; m.wrapsBands {
+		b.wide = m.size.width + 1
+	}
 	return b.paint(rows)
 }
 
-func (m *transcript) add(b block) tea.Cmd {
+func (m *transcript) add(b block) {
 	m.settle()
 	m.blocks = append(m.blocks, b)
-	return m.print()
+	m.live.apart = true
 }
 
 // settle turns the steps folded so far into a block of their own.
@@ -122,14 +161,25 @@ func (m *transcript) settle() {
 	}
 }
 
-// print writes finished blocks above the live view. Bubble Tea discards
-// Println on the alternate screen, so they wait there.
-func (m *transcript) print() tea.Cmd {
+// take returns what the screen has to do before it draws the live view.
+func (m *transcript) take() []step {
+	steps := m.steps
+	m.steps = nil
+	return steps
+}
+
+// print puts finished blocks above the live view, for the next frame. On the
+// full screen they wait.
+func (m *transcript) print() {
 	if m.reading() || m.history != nil {
-		return nil
+		return
+	}
+	if m.faded {
+		m.repaint()
 	}
 	if m.stale {
-		return m.redraw()
+		m.redraw()
+		return
 	}
 	var rows []string
 	for ; m.done < len(m.blocks); m.done++ {
@@ -137,77 +187,93 @@ func (m *transcript) print() tea.Cmd {
 			rows = append(rows, m.layOut(m.done)...)
 		}
 	}
-	if len(rows) == 0 {
-		return nil
+	if len(rows) == 0 && !m.wipe {
+		return
 	}
-	clear := ""
 	if m.wipe {
-		clear, m.wipe = ansi.EraseEntireScreen+ansi.CursorHomePosition, false
-	}
-	if m.erase > 0 {
-		clear = ansi.CursorUp(m.erase) + deleteView
-		m.below += m.erase
 		m.erase = 0
 	}
-	m.printed(rows)
-	return tea.Println(clear + strings.Join(rows, "\n"))
+	m.replace(m.erase, rows)
+	m.erase, m.wipe = 0, false
+}
+
+// replace prints rows over the last ones above the live view.
+func (m *transcript) replace(over int, rows []string) {
+	m.steps = append(m.steps, step{rows: rows, over: over, clear: m.wipe})
+	if m.wipe {
+		m.below, m.least, m.since = m.size.height, m.size.height, m.size.height
+	}
+	m.moved(-over)
+	for _, row := range rows {
+		m.moved(rowHeight(row, m.size.width+1))
+	}
+}
+
+// moved keeps count as the live view moves down, until it's at the bottom.
+func (m *transcript) moved(rows int) {
+	m.height += rows
+	m.since += rows
+	m.below, m.least = max(0, m.below-rows), max(0, m.least-rows)
 }
 
 // room is how many printed rows are still on screen above the live view.
 func (m *transcript) room() int { return max(0, m.size.height-m.below) }
 
-func (m *transcript) drawn(view string) {
-	m.view, m.viewRows = view, strings.Count(view, "\n")+1
-	m.below = max(m.below, m.viewRows)
+func (m *transcript) drawn(view []string) {
+	m.view, m.below, m.least = view, max(m.below, len(view)), max(m.least, len(view))
 }
 
-func (m *transcript) printed(rows []string) {
-	for _, row := range rows {
-		m.below -= rowHeight(row, m.size.width+1)
-	}
-	m.below = max(m.below, 0)
-}
+// lost is for a window that changed size. How many rows above the live view are
+// still on screen depends on the terminal, so none are touched until it says.
+func (m *transcript) lost() { m.below = m.size.height }
 
-// narrowed counts the rows the terminal added when it wrapped the live view.
-func (m *transcript) narrowed(from int) {
-	for line := range strings.SplitSeq(m.view, "\n") {
-		if strings.HasSuffix(line, bandEnd) {
-			line = strings.Repeat(" ", from+1)
-		}
-		m.below += rowHeight(line, m.size.width+1) - 1
-	}
+// asked is when the terminal looks where its cursor is, some rows down the live
+// view, and found when its answer is here.
+func (m *transcript) asked(down int) { m.since, m.least, m.down = 0, 0, down }
+
+func (m *transcript) found(row int) {
+	m.below = max(m.least, m.size.height-row+m.down-m.since)
+	m.stale = m.stale || m.resized
 }
 
 // redraw replaces the blocks still on screen. Rows that already scrolled away
 // belong to the terminal and stay as they were.
-func (m *transcript) redraw() tea.Cmd {
+func (m *transcript) redraw() {
 	m.stale = false
-	room := m.room()
-	up, from, changed := 0, m.done, false
-	var visible int // rows we can replace in a partially visible block
-	var gone int    // letters of the first block to draw that are in the scrollback
-	for from > 0 && !m.blocks[from-1].past {
-		b := &m.blocks[from-1]
-		height := b.height(m.size.width + 1)
-		if up+height > room {
-			if up == room || !m.resized && !b.changed(m.show) {
-				break
-			}
-			if m.resized {
-				gone = lettersAbove(b.printed, up+height-room, m.size.width+1)
-			} else {
-				visible = room - up
-			}
-			up, from, changed = room, from-1, true
-			break
-		}
-		up += height
-		from--
-		changed = changed || m.resized || b.changed(m.show)
+	room, resized := m.room(), m.resized
+	if room == 0 {
+		m.print() // The rest can wait for the terminal to say what's on screen.
+		return
 	}
 	m.resized = false
+	up, from, changed := 0, m.done, false
+	visible := 0 // rows we can replace in a partially visible block
+	for from > 0 && !m.blocks[from-1].past {
+		b := &m.blocks[from-1]
+		lines, rows := b.fits(room-up, m.size.width+1)
+		if whole := lines == len(b.printed); !whole {
+			if lines == 0 || !resized && !b.changed(m.show) {
+				break
+			}
+			if resized {
+				b.cut = true
+				b.over += letters(b.printed[:len(b.printed)-lines])
+			} else {
+				visible = rows
+			}
+			up, from, changed = up+rows, from-1, true
+			break
+		}
+		up += rows
+		from--
+		changed = changed || resized || b.changed(m.show)
+		if b.cut {
+			break // What's over it is the rest of it.
+		}
+	}
 	if !changed {
-		return m.print()
+		m.print()
+		return
 	}
 	var rows []string
 	m.done = from
@@ -217,59 +283,39 @@ func (m *transcript) redraw() tea.Cmd {
 			if visible > 0 {
 				// Only replace the suffix above the prompt. The prefix is
 				// already in the terminal's scrollback.
-				for i := len(lines) - 1; i >= 0; i-- {
-					visible -= rowHeight(lines[i], m.size.width+1)
-					if visible < 0 {
-						lines = lines[i+1:]
-						break
-					}
-				}
-				visible = 0
-			} else if gone > 0 {
-				lines = after(lines, gone, b.edge)
-				gone = 0
+				last, _ := b.fits(visible, m.size.width+1)
+				lines, visible = lines[len(lines)-last:], 0
 			}
 			rows = append(rows, lines...)
 		}
 	}
-	clear := deleteView
-	if up > 0 {
-		clear = ansi.CursorUp(up) + clear
-		m.below += up
-	}
-	m.printed(rows)
-	return tea.Println(clear + strings.Join(rows, "\n"))
+	m.replace(up, rows)
 }
 
 func isLetter(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }
 
-// lettersAbove counts the letters in the first rows of what was printed. Text
-// keeps its letters when it wraps at another width.
-func lettersAbove(printed []string, rows, width int) (letters int) {
+// letters counts them in lines that scrolled away. Text keeps its letters when it
+// wraps at another width.
+func letters(printed []string) (n int) {
 	for _, line := range printed {
-		if rows <= 0 {
-			break
-		}
-		// The terminal cuts a line that is too long now, wherever it ends.
-		text := ansi.Truncate(ansi.Strip(line), rows*width, "")
-		rows -= rowHeight(line, width)
-		for _, r := range text {
+		for _, r := range ansi.Strip(line) {
 			if isLetter(r) {
-				letters++
+				n++
 			}
 		}
 	}
-	return letters
+	return n
 }
 
 // after is the rows without their first letters.
 func after(rows []string, letters int, whole bool) []string {
+	rows = slices.Clone(rows)
 	for i, row := range rows {
 		text := ansi.Strip(row)
 		for at, r := range text {
 			if letters == 0 && r != ' ' {
 				at = strings.LastIndexByte(text[:at], ' ') + 1 // The terminal can cut a word in two.
-				if at > gutter && !whole && i > 0 {
+				if at > gutter && !whole {
 					rows[i] = strings.Repeat(" ", gutter) + ansi.TruncateLeft(row, ansi.StringWidth(text[:at]), "")
 				}
 				return rows[i:]
@@ -277,9 +323,6 @@ func after(rows []string, letters int, whole bool) []string {
 			if isLetter(r) {
 				letters--
 			}
-		}
-		if letters == 0 && i == 0 {
-			return rows
 		}
 	}
 	return rows[len(rows):]
@@ -339,7 +382,7 @@ func (m *chatModel) toggle(output bool) tea.Cmd {
 	if last := t.last(output); on && m.turn == nil && last >= 0 && !t.onScreen(last) {
 		return m.readFrom(last)
 	}
-	return tea.Sequence(t.print(), t.reflow(m.state, m.layout))
+	return nil
 }
 
 // last is the newest block a toggle has something to show for.
@@ -371,7 +414,7 @@ func (m *chatModel) readFrom(i int) tea.Cmd {
 	t.history = h
 	m.layoutHistory()
 	h.scroll = clamp(len(h.lines)-len(above)-h.rows, 0, h.limit())
-	return enterReader()
+	return t.enterReader()
 }
 
 // loadedBlock draws an entry of a loaded conversation as it looked live.
@@ -390,8 +433,12 @@ func loadedBlock(entry chatEntry, wordWrap bool) block {
 }
 
 func thoughtRows(text string, width int) []string {
+	return wrapThought(strings.TrimSpace(text), width)
+}
+
+func wrapThought(text string, width int) []string {
 	var rows []string
-	for _, line := range wrapChatText(strings.TrimSpace(tui.TerminalText(text)), max(12, width-1)) {
+	for _, line := range wrapChatText(tui.TerminalText(text), max(12, width-1)) {
 		rows = append(rows, hint.Render(line))
 	}
 	return rows

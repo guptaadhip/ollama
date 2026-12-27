@@ -17,6 +17,11 @@ The suite uses a temporary home and a loopback model server. It needs no
 downloaded models or sign-in. Inspect the relevant `.ansi` captures in
 `$out/screens` for clipping, duplicate output and lost drafts.
 
+`screen.go` is the only code that writes to the terminal. `terminal_test.go`
+stands in for one, with the quirks of real ones, and `screen_test.go` and
+`resize_test.go` replay random sessions through it. A special case in the
+renderer needs a test there that fails without it.
+
 For bugs that depend on terminal rendering or timing, add a checkpoint to
 `testdata/streaming`. Pause the mock response until the expected screen is
 visible so the test can catch failures during generation.

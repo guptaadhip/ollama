@@ -16,13 +16,23 @@ func newLayout(width, height int) layout {
 
 func (l layout) contentRows(boxHeight int) int { return max(0, l.height-boxHeight-1) }
 
-func (m *chatModel) View() string {
-	view := m.view()
-	if !m.transcript.reading() && m.transcript.history == nil {
-		view = "\n" + view // One blank row between the conversation and what's live.
-		m.transcript.drawn(view)
+// frame is what's live on the screen now. It first moves what's finished above it.
+func (m *chatModel) frame() []string {
+	t := &m.transcript
+	t.commit(m.state.WordWrap)
+	t.print()
+	t.reflow(m.state)
+	rows := strings.Split(m.view(), "\n")
+	if t.reading() || t.history != nil {
+		return rows
 	}
-	return inlineStart + view
+	above := []string{""} // Between the conversation and what's live.
+	if m.overlay.picker == nil && m.overlay.approval == nil {
+		above = t.live.above()
+	}
+	rows = append(above, rows...)
+	t.drawn(rows)
+	return rows
 }
 
 func (m *chatModel) view() string {
@@ -61,6 +71,7 @@ func (m *chatModel) view() string {
 		} else if len(lines) > 0 && len(lines) < page && lines[len(lines)-1] != "" {
 			lines = append(lines, "")
 		}
+		lines = append(lines, m.transcript.hold(len(lines), page)...)
 		lines = append(lines, controls...)
 	}
 	lines = lines[max(0, len(lines)-available):]

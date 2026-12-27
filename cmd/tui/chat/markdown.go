@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -905,88 +906,137 @@ func renderMarkdownTable(lines []string, width int) ([]string, int) {
 	if len(lines) < 2 || !strings.Contains(lines[0], "|") || !isMarkdownTableSeparator(lines[1]) {
 		return nil, 0
 	}
-	var rows [][]markdownCell
-	var natural, words []int
+	var table markdownTable
 	consumed := 0
 	for ; consumed < len(lines) && strings.Contains(lines[consumed], "|"); consumed++ {
-		if consumed == 1 {
-			continue
-		}
-		var row []markdownCell
-		style := markdownInlineStyle(0)
-		if consumed == 0 {
-			style = markdownStrong
-		}
-		for i, text := range parseMarkdownTableRow(lines[consumed]) {
-			row = append(row, newMarkdownCell(text, style))
-			if i == len(natural) {
-				natural, words = append(natural, 1), append(words, 1)
-			}
-			line, word := row[i].widths()
-			natural[i], words[i] = max(natural[i], line), max(words[i], word)
-		}
-		rows = append(rows, row)
+		table.add(lines[consumed])
 	}
+	return table.draw(width, math.MaxInt), consumed
+}
 
-	columns := len(natural)
-	available := width - 3*columns - 1
-	widths := markdownTableWidths(natural, words, available)
+// markdownTable keeps what it has drawn. A new row only draws the others again
+// if it changes the columns.
+type markdownTable struct {
+	lines          int
+	rows           [][]markdownCell
+	natural, words []int
+	aligns         []string
+	bare           bool // the header is empty
+
+	width  int
+	widths []int
+	list   bool
+	done   int // how many rows are in drawn
+	drawn  []string
+}
+
+func (t *markdownTable) add(line string) {
+	t.lines++
+	if t.lines == 2 {
+		t.aligns = parseMarkdownTableRow(line)
+		return
+	}
+	style := markdownInlineStyle(0)
+	if t.lines == 1 {
+		style, t.bare = markdownStrong, strings.Trim(line, "| \t") == ""
+	}
+	var row []markdownCell
+	for i, text := range parseMarkdownTableRow(line) {
+		row = append(row, newMarkdownCell(text, style))
+		if i == len(t.natural) {
+			t.natural, t.words = append(t.natural, 1), append(t.words, 1)
+		}
+		line, word := row[i].widths()
+		t.natural[i], t.words[i] = max(t.natural[i], line), max(t.words[i], word)
+	}
+	t.rows = append(t.rows, row)
+}
+
+func (t *markdownTable) columns(width int) []int {
+	available := width - 3*len(t.natural) - 1
+	widths := markdownTableWidths(t.natural, t.words, available)
 	if widths == nil {
+		words := slices.Clone(t.words)
 		for i := range words {
 			words[i] = min(words[i], 12) // Break long words before giving up on the grid.
 		}
-		widths = markdownTableWidths(natural, words, available)
+		widths = markdownTableWidths(t.natural, words, available)
 	}
-	wrapped := make([][][]string, len(rows))
-	tall := false
-	for i, row := range rows {
-		for c := range min(len(row), len(widths)) {
-			text := row[c].wrap(widths[c])
-			tall = tall || len(text) > 6 && widths[c] < 24
-			wrapped[i] = append(wrapped[i], text)
-		}
-	}
-	if widths == nil || tall {
-		return markdownTableList(rows, width), consumed
-	}
+	return widths
+}
 
-	aligns := parseMarkdownTableRow(lines[1])
-	rule := func(left, middle, right string) string {
-		parts := make([]string, columns)
-		for i, w := range widths {
-			parts[i] = strings.Repeat("─", w+2)
+// draw returns the last rows of the drawing, up to the limit.
+func (t *markdownTable) draw(width, limit int) []string {
+	if widths := t.columns(width); width != t.width || !slices.Equal(widths, t.widths) {
+		t.width, t.widths, t.list, t.done = width, widths, widths == nil, 0
+		t.drawn = []string{t.rule("┌", "┬", "┐")}
+	}
+	for ; t.done < len(t.rows) && !t.list; t.done++ {
+		if !t.drawRow(t.rows[t.done], t.done == 0) {
+			t.list, t.done = true, 0
+			break
 		}
-		return chatTableBorderStyle.Render(left + strings.Join(parts, middle) + right)
+	}
+	if !t.list {
+		first := max(0, len(t.drawn)+1-limit)
+		return append(slices.Clone(t.drawn[first:]), t.rule("└", "┴", "┘"))
+	}
+	if len(t.rows) == 1 {
+		return markdownTableList(t.rows, width)
+	}
+	if t.done == 0 {
+		t.done, t.drawn = 1, nil
+	}
+	for ; t.done < len(t.rows); t.done++ {
+		if t.done > 1 {
+			t.drawn = append(t.drawn, "")
+		}
+		t.drawn = append(t.drawn, markdownTableList([][]markdownCell{t.rows[0], t.rows[t.done]}, width)...)
+	}
+	return slices.Clone(t.drawn[max(0, len(t.drawn)-limit):])
+}
+
+func (t *markdownTable) rule(left, middle, right string) string {
+	parts := make([]string, len(t.widths))
+	for i, w := range t.widths {
+		parts[i] = strings.Repeat("─", w+2)
+	}
+	return chatTableBorderStyle.Render(left + strings.Join(parts, middle) + right)
+}
+
+// drawRow reports false for a row so tall that a list reads better.
+func (t *markdownTable) drawRow(row []markdownCell, header bool) bool {
+	height := 1
+	var cells [][]string
+	for c := range min(len(row), len(t.widths)) {
+		text := row[c].wrap(t.widths[c])
+		if len(text) > 6 && t.widths[c] < 24 {
+			return false
+		}
+		cells, height = append(cells, text), max(height, len(text))
+	}
+	if header && t.bare {
+		return true
+	}
+	if len(t.drawn) > 1 {
+		t.drawn = append(t.drawn, t.rule("├", "┼", "┤"))
 	}
 	bar := chatTableBorderStyle.Render("│")
-	rendered := []string{rule("┌", "┬", "┐")}
-	if strings.Trim(lines[0], "| \t") == "" {
-		wrapped = wrapped[1:]
-	}
-	for i, row := range wrapped {
-		if i > 0 {
-			rendered = append(rendered, rule("├", "┼", "┤"))
-		}
-		height := 1
-		for _, cell := range row {
-			height = max(height, len(cell))
-		}
-		for y := range height {
-			line := bar
-			for c, w := range widths {
-				text, align := "", ""
-				if c < len(row) && y < len(row[c]) {
-					text = row[c][y]
-				}
-				if c < len(aligns) {
-					align = aligns[c]
-				}
-				line += " " + alignMarkdownCell(text, align, w) + " " + bar
+	for y := range height {
+		line := bar
+		for c, w := range t.widths {
+			text, align := "", ""
+			if c < len(cells) && y < len(cells[c]) {
+				text = cells[c][y]
 			}
-			rendered = append(rendered, line)
+			if c < len(t.aligns) {
+				align = t.aligns[c]
+			}
+			line += " " + alignMarkdownCell(text, align, w) + " " + bar
 		}
+		t.drawn = append(t.drawn, line)
 	}
-	return append(rendered, rule("└", "┴", "┘")), consumed
+	return true
 }
 
 func alignMarkdownCell(text, align string, width int) string {

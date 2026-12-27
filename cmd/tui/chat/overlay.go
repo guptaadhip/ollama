@@ -55,19 +55,19 @@ func (m *chatModel) openPage(title, subtitle string, lines func(int) []string) t
 		return nil
 	}
 	m.transcript.page = &textPage{title: title, subtitle: subtitle, lines: lines}
-	return tea.EnterAltScreen // Without the mouse, so text can be selected.
+	m.transcript.steps = append(m.transcript.steps, step{page: 1}) // Without the wheel, so text can be selected.
+	return nil
 }
 
 func (t *transcript) reading() bool {
 	return t.page != nil
 }
 
-func (t *transcript) closeReader() tea.Cmd {
-	if !t.reading() {
-		return nil
+func (t *transcript) closeReader() {
+	if t.reading() {
+		t.page = nil
+		t.steps = append(t.steps, step{page: -1})
 	}
-	t.page = nil
-	return tea.Sequence(tea.ExitAltScreen, t.print())
 }
 
 type Picker struct {

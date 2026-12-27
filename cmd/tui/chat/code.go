@@ -91,23 +91,28 @@ type liveCode struct {
 	source, coloredRows []string // whole lines of the one in progress
 }
 
-// color colors each line once, when it ends. It looks back far enough to know
-// what a line is part of, but not over a whole long file each time.
+// color colors each line once, when it ends.
 func (c *liveCode) color(language string, lines []string) []string {
-	const lookBack = 200
 	style := markdownCodeStyle()
 	if language != c.language || style != c.style || len(lines) < len(c.source) || !slices.Equal(c.source, lines[:len(c.source)]) {
 		*c = liveCode{blocks: c.blocks, language: language, style: style}
 	}
 	if from := len(c.source); from < len(lines) {
-		start := max(0, from-lookBack)
-		rows := lines[start:]
-		if colored, ok := colorCode(language, strings.Join(rows, "\n")+"\n"); ok {
-			if split := wrapHighlightedMarkdownCode(colored, wholeLines); len(split) == len(rows) {
-				rows = split
-			}
-		}
-		c.source, c.coloredRows = slices.Clone(lines), append(c.coloredRows, rows[from-start:]...)
+		c.source, c.coloredRows = slices.Clone(lines), append(c.coloredRows, colorFrom(language, lines, from)...)
 	}
 	return c.coloredRows
+}
+
+// colorFrom colors the lines after the first ones. It looks back far enough to
+// know what they're part of, but not over a whole long file.
+func colorFrom(language string, lines []string, from int) []string {
+	const lookBack = 200
+	start := max(0, from-lookBack)
+	rows := lines[start:]
+	if colored, ok := colorCode(language, strings.Join(rows, "\n")+"\n"); ok {
+		if split := wrapHighlightedMarkdownCode(colored, wholeLines); len(split) == len(rows) {
+			rows = split
+		}
+	}
+	return rows[from-start:]
 }

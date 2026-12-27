@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -16,6 +17,35 @@ type keyInput struct {
 	kitty   bool
 	paste   bool
 	pending []byte
+	places  atomic.Int32 // how many answers about the cursor are on their way
+	at      placeMsg
+}
+
+// placeMsg is where the cursor is, in a window of this size. Some terminals
+// change it a while before they tell.
+type placeMsg struct{ row, width, height int }
+
+func (in *keyInput) place(seq string) bool {
+	args := strings.Split(strings.TrimPrefix(seq[:len(seq)-1], "\x1b["), ";")
+	if in.places.Load() == 0 || len(args) < 2 {
+		return false
+	}
+	var n [3]int
+	for i, arg := range args[:min(len(args), 3)] {
+		n[i], _ = strconv.Atoi(arg)
+	}
+	switch {
+	case seq[len(seq)-1] == 't' && n[0] == 8:
+		in.at.width, in.at.height = n[2], n[1]
+	case seq[len(seq)-1] == 'R':
+		in.at.row = n[0] - 1
+		if in.places.Add(-1) == 0 {
+			go in.send(in.at)
+		}
+	default:
+		return false
+	}
+	return true
 }
 
 func (in *keyInput) Read(buf []byte) (int, error) {
@@ -74,7 +104,13 @@ func (in *keyInput) translate(buf []byte) int {
 			in.paste = true
 		case ansi.BracketedPasteEnd:
 			in.paste = false
+		case themeDark, themeLight:
+			go in.send(themeMsg{})
+			continue
 		default:
+			if in.place(string(seq)) {
+				continue
+			}
 			if !in.paste {
 				if key := in.legacyKey(string(seq)); key != "" {
 					out = append(out, key...)

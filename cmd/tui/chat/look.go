@@ -48,7 +48,7 @@ func shortPath(path string) string {
 // A table shows whole rows, so its columns don't move at every word.
 func closeMarks(text string) string {
 	last := text[strings.LastIndexByte(text, '\n')+1:]
-	if last != "" && strings.Trim(last, "`") == "" { // A fence, once it's whole.
+	if words := strings.TrimSpace(last); words != "" && strings.Trim(words, "`") == "" { // A fence, once it's whole.
 		return strings.TrimSuffix(text[:len(text)-len(last)], "\n")
 	}
 	if strings.Count(text, "```")%2 == 1 || strings.HasPrefix(strings.TrimSpace(last), "``") {
