@@ -568,6 +568,7 @@ func TestGemma4ParserCallWithoutTag(t *testing.T) {
 		{"tag comes later", "Try call:record{}. <|tool_call>call:record{}<tool_call|>", "Try call:record{}.", "", 1},
 		{"only mentioned", "Try call:record{x} next.<channel|>Done.", "Try call:record{x} next.", "Done.", 0},
 		{"never finished", "<channel|>Try call:record{x", "", "Try call:record{x", 0},
+		{"mentioned with its end", "<channel|>Write call:record{}<tool_call|> for that.", "", "Write call:record{}<tool_call|> for that.", 0},
 		{"unknown tool", "<channel|>call:other{}<tool_call|>", "", "call:other{}<tool_call|>", 0},
 	}
 	for _, tt := range tests {
@@ -632,6 +633,38 @@ func TestGemma4ParserQuotedCalls(t *testing.T) {
 						t.Errorf("%q after a %s message, chunk size %d: text %q, %d calls", input, role, size, text, calls)
 					}
 				}
+			}
+		}
+	}
+}
+
+// With a format, tags and calls in the answer are part of its JSON.
+func TestGemma4ParserStructuredOutput(t *testing.T) {
+	const thought = "Return <|tool_call>call:record{}<tool_call|> and call:record{}<tool_call|>."
+	const answer = `{"a":"x<channel|>y","b":"<|channel>","c":"call:record{}<tool_call|>","d":"<|tool_call>call:record{}<tool_call|>"}`
+	for _, tt := range []struct {
+		input, role, thinking string
+	}{
+		{answer, "user", ""},
+		{"<|channel>thought\n" + thought + "\n<channel|>" + answer, "user", thought},
+		{thought + "\n<channel|>" + answer, "tool", thought}, // after a tool result, the reply starts in a thought
+	} {
+		for _, size := range []int{1, len(tt.input)} {
+			p := &Gemma4Parser{hasThinkingSupport: true}
+			p.Init([]api.Tool{{Function: api.ToolFunction{Name: "record"}}}, &api.Message{Role: tt.role}, &api.ThinkValue{Value: tt.thinking != ""})
+			p.SetStructuredOutput()
+			var content, thinking string
+			for i := 0; i < len(tt.input); i += size {
+				end := min(i+size, len(tt.input))
+				c, th, calls, err := p.Add(tt.input[i:end], end == len(tt.input))
+				if err != nil || len(calls) > 0 {
+					t.Fatalf("calls %v, error %v", calls, err)
+				}
+				content += c
+				thinking += th
+			}
+			if content != answer || thinking != tt.thinking {
+				t.Errorf("chunk size %d: content %q, thinking %q", size, content, thinking)
 			}
 		}
 	}
@@ -963,6 +996,11 @@ func TestGemma4Parser_StreamingSplitThinkingTag(t *testing.T) {
 			name:            "stray_close_tag_before_content",
 			chunks:          []string{"First", ".<chan", "nel|>", "Second."},
 			expectedContent: "First.\n\nSecond.",
+		},
+		{
+			name:            "close_tag_only_mentioned",
+			chunks:          []string{"Use ", "<channel|>", " or \"", "<channel|>", "\"."},
+			expectedContent: "Use <channel|> or \"<channel|>\".",
 		},
 		{
 			name:            "stray_close_tag_before_tool_call",

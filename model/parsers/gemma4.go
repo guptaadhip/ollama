@@ -23,6 +23,7 @@ const (
 	Gemma4CollectingThinking
 	Gemma4CollectingToolCall
 	Gemma4IgnoringPostToolCallNoise
+	Gemma4CollectingStructuredOutput // the answer to a request with a format, all of it content
 )
 
 const (
@@ -54,6 +55,7 @@ type Gemma4Parser struct {
 	callIndex             int
 	hasThinkingSupport    bool
 	thinkingEnabled       bool // true when both model supports and user requested thinking
+	structured            bool // the request sets a format, so the answer is JSON
 	contentPrefill        bool // true when the prompt continues assistant content
 	needsChannelNameStrip bool // true when we just entered thinking and need to strip "thought\n"
 }
@@ -86,6 +88,7 @@ func (p *Gemma4Parser) PreservedTokens() []string {
 
 func (p *Gemma4Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
+	p.structured = false
 	p.untaggedStarts = nil
 	for _, tool := range tools {
 		p.untaggedStarts = append(p.untaggedStarts, "call:"+tool.Function.Name+"{")
@@ -213,6 +216,13 @@ func longestOverlap(bufStr string, tags ...string) int {
 	return maxOverlap
 }
 
+// SetStructuredOutput tells the parser that the request sets a format. A tag or
+// a call in the answer is then part of a JSON string.
+func (p *Gemma4Parser) SetStructuredOutput() {
+	p.structured = true
+	p.untaggedStarts = nil
+}
+
 // quoted reports whether a tag after s, the start of the buffer, is in Markdown
 // code: inline code, or the first thing in a code block. gemma4:e4b puts calls
 // there to show what they look like, and gemma4:12b the tag that opens a thought.
@@ -234,6 +244,16 @@ func (p *Gemma4Parser) quoted(s string) bool {
 		prev = r
 	}
 	return open
+}
+
+// mentioned reports whether the text is about the tag or call between before, the
+// start of the buffer, and after. The ones gemma4 leaves by mistake have no space
+// or quote next to them.
+func (p *Gemma4Parser) mentioned(before, after string) bool {
+	if before == "" {
+		before = p.text.String()
+	}
+	return before != "" && strings.IndexByte(" \t\"'([{", before[len(before)-1]) >= 0 || after != "" && strings.IndexByte(" \t\r\n\"')]}", after[0]) >= 0
 }
 
 // indexUnquoted returns the start of the first tag in s that isn't quoted, or -1.
@@ -259,7 +279,7 @@ func (p *Gemma4Parser) untaggedCall(s string, done bool) (start int, complete bo
 		start += i
 		// A tag right before it has already been taken as text.
 		named := slices.ContainsFunc(p.untaggedStarts, func(call string) bool { return strings.HasPrefix(s[start:], call) })
-		if named && !p.quoted(s[:start]) && !strings.HasSuffix(p.text.String()+s[:start], gemma4ToolCallOpenTag) {
+		if named && !p.quoted(s[:start]) && !p.mentioned(s[:start], "") && !strings.HasSuffix(p.text.String()+s[:start], gemma4ToolCallOpenTag) {
 			break
 		}
 		start++
@@ -270,7 +290,8 @@ func (p *Gemma4Parser) untaggedCall(s string, done bool) (start int, complete bo
 		s = s[:start+end]
 	}
 	call := s[start:]
-	if p.indexUnquoted(s, gemma4ToolCallStartRe) >= 0 || strings.Contains(call, gemma4ThinkingOpenTag) || strings.Contains(call, gemma4ThinkingCloseTag) {
+	// A tag in the text before it comes first.
+	if p.indexUnquoted(s, gemma4ToolCallStartRe) >= 0 || strings.Contains(s, gemma4ThinkingOpenTag) || strings.Contains(s, gemma4ThinkingCloseTag) {
 		return -1, false
 	}
 	if end < 0 {
@@ -306,16 +327,26 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 	switch p.state {
 	case Gemma4CollectingContent:
+		if answer := strings.TrimLeftFunc(bufStr, unicode.IsSpace); p.structured && !strings.HasPrefix(answer, gemma4ThinkingOpenTag) {
+			if !done && strings.HasPrefix(gemma4ThinkingOpenTag, answer) {
+				return events, false
+			}
+			p.state = Gemma4CollectingStructuredOutput
+			return events, true
+		}
+
 		// A channel marker inside a tool argument belongs to the call.
 		callAt := p.indexUnquoted(bufStr, gemma4ToolCallStartRe)
 		thoughtAt := p.indexUnquoted(bufStr, gemma4ThoughtStartRe)
 
 		// gemma4:e4b can close a thought it never opened. Show a paragraph
 		// break instead of the tag, once something follows it.
-		closeAt := p.indexUnquoted(bufStr, gemma4ThoughtEndRe)
-		if closeAt >= 0 && (callAt < 0 || closeAt < callAt) && (thoughtAt < 0 || closeAt < thoughtAt) {
-			before, after := bufStr[:closeAt], bufStr[closeAt+len(gemma4ThinkingCloseTag):]
-			if after != "" || done {
+		for _, at := range gemma4ThoughtEndRe.FindAllStringIndex(bufStr, -1) {
+			before, after := bufStr[:at[0]], bufStr[at[1]:]
+			if callAt >= 0 && callAt < at[0] || thoughtAt >= 0 && thoughtAt < at[0] || after == "" && !done {
+				break
+			}
+			if !p.quoted(before) && !p.mentioned(before, after) {
 				p.buffer.Reset()
 				p.buffer.WriteString(strings.TrimRightFunc(before, unicode.IsSpace) + "\n\n" + strings.TrimLeftFunc(after, unicode.IsSpace))
 				return events, true
@@ -376,6 +407,10 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		}
 		return events, false
 
+	case Gemma4CollectingStructuredOutput:
+		p.buffer.Reset()
+		return append(events, gemma4EventContent{content: bufStr}), false
+
 	case Gemma4CollectingThinking:
 		// Strip channel name (e.g., "thought\n") after <|channel>.
 		// Gemma 4 format: <|channel>thought\n...content...<channel|>
@@ -405,7 +440,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		thinking, remaining, ended := strings.Cut(bufStr, gemma4ThinkingCloseTag)
 		remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
 		// A call can start before the thought is closed, and ends it.
-		if call := p.indexUnquoted(thinking, gemma4ToolCallStartRe); call >= 0 {
+		if call := p.indexUnquoted(thinking, gemma4ToolCallStartRe); call >= 0 && !p.structured {
 			thinking, remaining, ended = bufStr[:call], bufStr[call:], true
 		}
 		if ended {

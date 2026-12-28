@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -51,6 +52,31 @@ func TestChatSendsGemma4ToolCallGrammar(t *testing.T) {
 		if (got.Grammar != "") != (len(tools) > 0) {
 			t.Errorf("%d tools: sent grammar %q", len(tools), got.Grammar)
 		}
+	}
+}
+
+func TestChatKeepsGemma4StructuredOutput(t *testing.T) {
+	const answer = `{"tag":"x<channel|>y","text":"call:next{}<tool_call|>"}`
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	mock := mockRunner{CompletionResponse: llm.CompletionResponse{Content: answer, Done: true}}
+	s := newServerWithMockRunner(t, &mock)
+	createSafetensorsTestModel(t, "gemma", model.ConfigV2{
+		ModelFormat: "safetensors", Renderer: gemma4RendererSmall, Parser: "gemma4", Capabilities: []string{"completion", "tools", "thinking"},
+	}, nil)
+
+	w := createRequest(t, s.ChatHandler, api.ChatRequest{
+		Model:    "gemma",
+		Messages: []api.Message{{Role: "user", Content: "Go on."}},
+		Tools:    api.Tools{{Type: "function", Function: api.ToolFunction{Name: "next"}}},
+		Format:   []byte(`"json"`),
+		Stream:   new(false),
+	})
+	var resp api.ChatResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("status %d, error %v: %s", w.Code, err, w.Body)
+	}
+	if resp.Message.Content != answer || len(resp.Message.ToolCalls) > 0 {
+		t.Errorf("content %q, calls %v", resp.Message.Content, resp.Message.ToolCalls)
 	}
 }
 
