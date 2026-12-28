@@ -81,8 +81,13 @@ func TestResizeDuringAnswer(t *testing.T) {
 					answers()
 					frame()
 				}
-				width = min(max(40, width+r.Intn(61)-30), 130)
-				height = min(max(20, height+r.Intn(11)-5), 40)
+				w, h := min(max(40, width+r.Intn(61)-30), 130), min(max(20, height+r.Intn(11)-5), 40)
+				if seed%3 == 0 && r.Intn(3) == 0 && !m.screen.settling {
+					w = 9 + r.Intn(12) // Narrower than the layout goes.
+				}
+				if liveFits(m, term.width, w, h) {
+					width, height = w, h
+				}
 				term.resize(width, height)
 				trail = append(trail, fmt.Sprintf("%d: %dx%d", i, width, height))
 				late = 0
@@ -112,17 +117,29 @@ func TestResizeDuringAnswer(t *testing.T) {
 				want = append(want, fmt.Sprintf("n%03d", j))
 			}
 			got := numbered.FindAllString(strings.Join(strings.Fields(all), " "), -1)
-			if len(got) == len(want)-1 && text != "" {
-				want = want[:len(got)] // The last number can still be on its way.
+			tall := len(m.transcript.live.lines)+8 > height
+			if len(got) == len(want)-1 && (text != "" || tall) {
+				want = want[:len(got)] // The last number is on its way, or over the top of the screen.
 			}
 			if strings.Join(got, " ") != strings.Join(want, " ") {
 				t.Fatalf("seed %d, step %d, kind %d: got %s\n%s\n%s", seed, i, kind, strings.Join(got, " "), strings.Join(trail, "\n"), all)
 			}
-			if c := strings.Count(all, "the question"); c != 1 {
+			if c := strings.Count(strings.Join(strings.Fields(all), ""), "thequestion"); c != 1 {
 				t.Fatalf("seed %d, step %d: the question is there %d times\n%s\n%s", seed, i, c, strings.Join(trail, "\n"), all)
 			}
 		}
 	}
+}
+
+// liveFits reports whether the live rows still fit when the terminal wraps them
+// again. If they don't, it pushes some into the scrollback, where they stay.
+func liveFits(m *chatModel, from, width, height int) bool {
+	live := block{printed: m.screen.live}
+	if m.transcript.wrapsBands {
+		live.wide = from
+	}
+	rows := live.height(width)
+	return rows > 0 && rows <= height-4 // It can grow before the program hears of it.
 }
 
 // Going back to a message and sending it again can happen between two frames.

@@ -147,7 +147,7 @@ func (m *transcript) layOut(i int) []string {
 		rows[i] = strings.TrimRight(row, " ") // Terminals disagree on whether to wrap those too.
 	}
 	if b.printed, b.wide = rows, 0; m.wrapsBands {
-		b.wide = m.size.width + 1
+		b.wide = m.size.columns
 	}
 	return b.paint(rows)
 }
@@ -206,24 +206,24 @@ func (m *transcript) print() {
 func (m *transcript) replace(over int, rows []string) {
 	m.steps = append(m.steps, step{rows: rows, over: over, clear: m.wipe})
 	if m.wipe {
-		m.cleared(m.size.height)
+		m.cleared(m.size.rows)
 	}
 	m.moved(-over)
 	for _, row := range rows {
-		m.moved(rowHeight(row, m.size.width+1))
+		m.moved(rowHeight(row, m.size.columns))
 	}
 }
 
 // clearScreen makes the next print start on an empty screen.
 func (m *transcript) clearScreen() {
-	m.lost(m.size.height)
+	m.lost(m.size.rows)
 	m.wipe = true
 }
 
 // placed is for when the terminal said where its cursor is. What had to wait for
 // that can be drawn again now.
 func (m *transcript) placed(row int) {
-	m.found(row, m.size.height)
+	m.found(row, m.size.rows)
 	m.stale = m.stale || m.resized
 }
 
@@ -231,7 +231,7 @@ func (m *transcript) placed(row int) {
 // belong to the terminal and stay as they were.
 func (m *transcript) redraw() {
 	m.stale = false
-	room, resized := m.room(m.size.height), m.resized
+	room, resized := m.room(m.size.rows), m.resized
 	if room == 0 {
 		m.print() // The rest can wait for the terminal to say what's on screen.
 		return
@@ -241,7 +241,7 @@ func (m *transcript) redraw() {
 	visible := 0 // rows we can replace in a partially visible block
 	for from > 0 && !m.blocks[from-1].past {
 		b := &m.blocks[from-1]
-		lines, rows := b.fits(room-up, m.size.width+1)
+		lines, rows := b.fits(room-up, m.size.columns)
 		if whole := lines == len(b.printed); !whole {
 			if lines == 0 || !resized && !b.changed(m.show) {
 				break
@@ -274,7 +274,7 @@ func (m *transcript) redraw() {
 			if visible > 0 {
 				// Only replace the suffix above the prompt. The prefix is
 				// already in the terminal's scrollback.
-				last, _ := b.fits(visible, m.size.width+1)
+				last, _ := b.fits(visible, m.size.columns)
 				lines, visible = lines[len(lines)-last:], 0
 			}
 			rows = append(rows, lines...)
@@ -392,9 +392,9 @@ func (m *transcript) onScreen(i int) bool {
 	}
 	rows := m.below
 	for j := i + 1; j < m.done; j++ {
-		rows += m.blocks[j].height(m.size.width + 1)
+		rows += m.blocks[j].height(m.size.columns)
 	}
-	return rows+max(1, m.blocks[i].height(m.size.width+1)) <= m.size.height
+	return rows+max(1, m.blocks[i].height(m.size.columns)) <= m.size.rows
 }
 
 // readFrom opens the reader at a block that has scrolled off the screen.

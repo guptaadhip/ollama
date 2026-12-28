@@ -6,12 +6,13 @@ import (
 )
 
 type layout struct {
-	width, height int
+	width, height int // to draw in, which has a minimum
+	columns, rows int // of the window itself, to count what's on screen
 }
 
 // Reserve the last column to avoid terminal auto-wrap at the right edge.
 func newLayout(width, height int) layout {
-	return layout{width: max(12, width-1), height: max(5, height)}
+	return layout{width: max(12, width-1), height: max(5, height), columns: width, rows: height}
 }
 
 func (l layout) contentRows(boxHeight int) int { return max(0, l.height-boxHeight-1) }

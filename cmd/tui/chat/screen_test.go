@@ -202,6 +202,17 @@ func TestPanicGivesTheTerminalBack(t *testing.T) {
 	}
 }
 
+// In a tiny window a band can be as wide as the line.
+func TestFullBandKeepsItsLastLetter(t *testing.T) {
+	term := newTerminal(10, 6)
+	s := newScreen(term, 10, 6, func() {})
+	s.do(step{rows: []string{"  question" + ansi.EraseLineRight + bandEnd}})
+	term.Write(s.frame([]string{"  a prompt" + ansi.EraseLineRight + bandEnd}))
+	if got := strings.Join(term.text(), "|"); got != "  question|  a prompt" {
+		t.Fatalf("screen = %q", got)
+	}
+}
+
 type slowTerminal struct {
 	mu   sync.Mutex
 	open chan struct{}

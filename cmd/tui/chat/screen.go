@@ -208,9 +208,12 @@ func (s *screen) drawLive(b *bytes.Buffer, rows []string) {
 		s.top(b)
 		return
 	}
+	s.resting, s.back = make([]string, len(rows)), end
+	for i, row := range rows {
+		s.resting[i] = ansi.Truncate(row, s.width, "") // As it is on screen.
+	}
 	// On the last letter, so it's never clear past the edge of a narrower window.
-	b.WriteString(strings.Repeat("\n", end-at) + ansi.CursorHorizontalAbsolute(max(1, ansi.StringWidth(rows[end]))))
-	s.resting, s.back = rows, end
+	b.WriteString(strings.Repeat("\n", end-at) + ansi.CursorHorizontalAbsolute(max(1, ansi.StringWidth(s.resting[end]))))
 }
 
 func (s *screen) drawPage(b *bytes.Buffer, rows []string) {
@@ -228,9 +231,10 @@ func (s *screen) drawPage(b *bytes.Buffer, rows []string) {
 	s.page = rows
 }
 
-// put writes a row over what was there. Rows that fill the line, or clear the
-// rest of it themselves, have nothing left to clear. A tab skips columns, and so
-// does a wide letter that wraps, so those rows clear their place first.
+// put writes a row over what was there. Bands clear the rest of the line
+// themselves. A row that fills the line must not: that would erase its last letter.
+// A tab skips columns, and so does a wide letter that wraps, so those rows clear
+// their place first.
 func (s *screen) put(b *bytes.Buffer, row string) {
 	rows, column := rowSize(row, s.width)
 	if rows > 1 {
@@ -238,10 +242,12 @@ func (s *screen) put(b *bytes.Buffer, row string) {
 	} else if strings.Contains(row, "\t") {
 		b.WriteString(ansi.EraseLineRight)
 	}
-	b.WriteString(row)
-	if column < s.width && !isBand(row) {
-		b.WriteString(ansi.EraseLineRight)
+	if column >= s.width {
+		row = strings.ReplaceAll(row, ansi.EraseLineRight, "")
+	} else if !isBand(row) {
+		row += ansi.EraseLineRight
 	}
+	b.WriteString(row)
 }
 
 // rowSize is how many rows of the terminal a line takes, and where it ends in
