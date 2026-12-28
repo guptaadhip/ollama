@@ -58,6 +58,8 @@ func filteredEnvLogValue(key, value string) string {
 
 type LlamaServer interface {
 	ModelPath() string
+	// Load starts the model. llama-server is ready to use once it returns, but
+	// for MLX, call WaitUntilRunning next.
 	Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error)
 	Ping(ctx context.Context) error
 	WaitUntilRunning(ctx context.Context) error
