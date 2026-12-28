@@ -54,7 +54,9 @@ const gemma4KeyChar = `[^:=,{}<>"\\\x5B\x5D\x00-\x20]`
 //
 // A call in Markdown code is text too, by the rule in Gemma4Parser.quoted. l is
 // the start of a line, w follows a space, "(" or "*", and q is inline code. b1 to
-// b3 open a code block, and b4 lets one "<" through as the first thing in it.
+// b3 and i are the line that opens a block, f and h are inside it, and g1 to g3
+// close it. After "<channel|>", which can end a thought in any of them, and after
+// a call without its tag, the text starts over at l.
 //
 // A list's "]" may also close an object the model left open. gemma4:12b often
 // drops that "}" after code that ends in one, and the parser puts it back.
@@ -95,15 +97,20 @@ u2 ::= [^<"] u0 | "<" u1 | "\"" u3 | ""
 u3 ::= [^<|] u0 | "<" u1 | "|" u4 | ""
 u4 ::= [^<>] u0 | "<" u1 | ""
 l ::= [^<\x60\t\n (*] t0 | [\t\n ] l | "\x60" b1 | [(*] w | "<" t1 | ""
-b1 ::= [^\x60\n] q | "\x60" b2 | "\n" l | ""
+b1 ::= [^\x60\n] q | "\x60" b2 | "\n" l | "<channel|>" l | ""
 b2 ::= [^<\x60\t\n (*] t0 | "\x60" b3 | [\t (*] w | "\n" l | "<" t1 | ""
-b3 ::= [A-Za-z_] b3 | "\n" b4 | [^<A-Za-z_\t\n (*] t0 | [\t (*] w | "<" t1 | ""
-b4 ::= [^\x60\t\n (*] t0 | [\t ] b4 | "\n" l | "\x60" b1 | [(*] w | ""
-q ::= [^\x60\n] q | "\x60" t0 | "\n" l | ""
+b3 ::= [^\x60\n] i | "\x60" b3 | "\n" f | "<channel|>" l | ""
+i ::= [^\x60\n] i | "\x60" t0 | "\n" f | "<channel|>" l | ""
+f ::= [^\x60\t\n ] h | [\t\n ] f | "\x60" g1 | "<channel|>" l | ""
+h ::= [^\n] h | "\n" f | "<channel|>" l | ""
+g1 ::= [^\x60\n] h | "\x60" g2 | "\n" f | "<channel|>" l | ""
+g2 ::= [^\x60\n] h | "\x60" g3 | "\n" f | "<channel|>" l | ""
+g3 ::= [^<\x60\t\n (*] t0 | "\x60" g3 | [\t (*] w | "\n" l | "<" t1 | ""
+q ::= [^\x60\n] q | "\x60" t0 | "\n" l | "<channel|>" l | ""
 w ::= [^<\x60\t\n (*] t0 | "\x60" q | [\t (*] w | "\n" l | "<" t1 | ""
 t0 ::= [^<\t\n (*] t0 | [\t (*] w | "\n" l | "<" t1 | ""
-t1 ::= [^<|\t\n (*] t0 | "|" t2 | [\t (*] w | "\n" l | "<" t1 | ""
-t2 ::= [^<t\t\n (*] t0 | "t" t3 | [\t (*] w | "\n" l | "<" t1 | ""
+t1 ::= [^<|\t\n (*] t0 | "|" t2 | "channel|>" l | "tool_call|>" l | [\t (*] w | "\n" l | "<" t1 | ""
+t2 ::= [^<t\t\n (*] t0 | "t" t3 | "channel>" l | [\t (*] w | "\n" l | "<" t1 | ""
 t3 ::= [^<o\t\n (*] t0 | "o" t4 | [\t (*] w | "\n" l | "<" t1 | ""
 t4 ::= [^<o\t\n (*] t0 | "o" t5 | [\t (*] w | "\n" l | "<" t1 | ""
 t5 ::= [^<l\t\n (*] t0 | "l" t6 | [\t (*] w | "\n" l | "<" t1 | ""

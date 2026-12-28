@@ -43,13 +43,11 @@ var (
 	gemma4ThoughtEndRe   = regexp.MustCompile(regexp.QuoteMeta(gemma4ThinkingCloseTag))
 )
 
-// The start of a code block, up to the first thing in it.
-var gemma4CodeBlockRe = regexp.MustCompile("^[ \t]*```[A-Za-z_]*\n[ \t]*$")
-
 type Gemma4Parser struct {
 	state                 Gemma4ParserState
 	buffer                strings.Builder
-	text                  strings.Builder // returned so far from the current thought or answer
+	code                  string // where the text so far leaves us, a state in gemma4Code
+	last                  byte   // the last character of that text
 	tools                 []api.Tool
 	untaggedStarts        []string // "call:NAME{" for each tool
 	callIndex             int
@@ -190,13 +188,13 @@ func (p *Gemma4Parser) parseEvents(done bool) []gemma4Event {
 		for _, event := range events {
 			switch event := event.(type) {
 			case gemma4EventContent:
-				p.text.WriteString(event.content)
+				p.wrote(event.content)
 			case gemma4EventThinkingContent:
-				p.text.WriteString(event.content)
+				p.wrote(event.content)
 			}
 		}
 		if p.state != state {
-			p.text.Reset()
+			p.code, p.last = "", 0
 		}
 		all = append(all, events...)
 	}
@@ -223,37 +221,74 @@ func (p *Gemma4Parser) SetStructuredOutput() {
 	p.untaggedStarts = nil
 }
 
+// gemma4Code follows Markdown code through the text. Its states are the rules of
+// the same name in gemma4ToolCallGrammar. Each lists the next one after a
+// backtick, a line break, a space or tab, a "(" or "*", and anything else.
+//
+// Every line that starts with "```" opens or closes a block, so that one inside a
+// Markdown document doesn't leave the rest of the reply in a block. Inline code
+// ends with its line. After most characters a backtick doesn't open it, but
+// closes code from an earlier line.
+var gemma4Code = map[string][5]string{
+	"":   {"b1", "", "", "w", "t0"}, // the start of a line, l in the grammar
+	"b1": {"b2", "", "q", "q", "q"},
+	"b2": {"b3", "", "w", "w", "t0"},
+	"b3": {"b3", "f", "i", "i", "i"}, // a line that opens a block
+	"i":  {"t0", "f", "i", "i", "i"},
+	"f":  {"g1", "f", "f", "h", "h"}, // the start of a line in a block
+	"h":  {"h", "f", "h", "h", "h"},
+	"g1": {"g2", "f", "h", "h", "h"},
+	"g2": {"g3", "f", "h", "h", "h"},
+	"g3": {"g3", "", "w", "w", "t0"}, // a line that closes a block
+	"q":  {"t0", "", "q", "q", "q"},  // inline code
+	"w":  {"q", "", "w", "w", "t0"},
+	"t0": {"t0", "", "w", "w", "t0"},
+}
+
+func gemma4CodeAfter(state, s string) string {
+	for i := range len(s) {
+		c := 4
+		switch s[i] {
+		case '`':
+			c = 0
+		case '\n':
+			c = 1
+		case ' ', '\t':
+			c = 2
+		case '(', '*':
+			c = 3
+		}
+		state = gemma4Code[state][c]
+	}
+	return state
+}
+
+func (p *Gemma4Parser) wrote(s string) {
+	if s != "" {
+		p.code, p.last = gemma4CodeAfter(p.code, s), s[len(s)-1]
+	}
+}
+
 // quoted reports whether a tag after s, the start of the buffer, is in Markdown
-// code: inline code, or the first thing in a code block. gemma4:e4b puts calls
-// there to show what they look like, and gemma4:12b the tag that opens a thought.
-// ToolCallGrammar has the same rule for calls.
+// code. gemma4:e4b puts calls there to show what they look like, and gemma4:12b
+// the tag that opens a thought.
 func (p *Gemma4Parser) quoted(s string) bool {
-	s = p.text.String() + s
-	line := strings.LastIndexByte(s, '\n') + 1
-	if line > 0 && gemma4CodeBlockRe.MatchString(s[strings.LastIndexByte(s[:line-1], '\n')+1:]) {
+	switch gemma4CodeAfter(p.code, s) {
+	case "b1", "b3", "i", "f", "h", "g1", "g2", "q":
 		return true
 	}
-
-	// Inline code ends with its line. After anything but a space, "(" or "*", a
-	// backtick closes code from an earlier line.
-	open, prev := false, ' '
-	for _, r := range s[line:] {
-		if r == '`' {
-			open = !open && strings.ContainsRune(" \t(*", prev)
-		}
-		prev = r
-	}
-	return open
+	return false
 }
 
 // mentioned reports whether the text is about the tag or call between before, the
 // start of the buffer, and after. The ones gemma4 leaves by mistake have no space
 // or quote next to them.
 func (p *Gemma4Parser) mentioned(before, after string) bool {
-	if before == "" {
-		before = p.text.String()
+	last := p.last
+	if before != "" {
+		last = before[len(before)-1]
 	}
-	return before != "" && strings.IndexByte(" \t\"'([{", before[len(before)-1]) >= 0 || after != "" && strings.IndexByte(" \t\r\n\"')]}", after[0]) >= 0
+	return strings.IndexByte(" \t\"'([{", last) >= 0 || after != "" && strings.IndexByte(" \t\r\n\"')]}", after[0]) >= 0
 }
 
 // indexUnquoted returns the start of the first tag in s that isn't quoted, or -1.
@@ -277,9 +312,8 @@ func (p *Gemma4Parser) untaggedCall(s string, done bool) (start int, complete bo
 			return -1, false
 		}
 		start += i
-		// A tag right before it has already been taken as text.
 		named := slices.ContainsFunc(p.untaggedStarts, func(call string) bool { return strings.HasPrefix(s[start:], call) })
-		if named && !p.quoted(s[:start]) && !p.mentioned(s[:start], "") && !strings.HasSuffix(p.text.String()+s[:start], gemma4ToolCallOpenTag) {
+		if named && !p.quoted(s[:start]) && !p.mentioned(s[:start], "") {
 			break
 		}
 		start++

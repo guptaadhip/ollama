@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"math/rand"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -172,6 +173,8 @@ func TestGemma4ToolGrammar(t *testing.T) {
 		`<|tool_call>call:f{a:[{b:<|"|>c<|"|>,d:[{e:<|"|>f}]}]}<tool_call|><eos>`,                    // unclosed string in a list in a list
 		"Write `<|tool_call>call:tool_name{...}<tool_call|>`, or **`<|tool_call>call{}`**.<eos>",     // shown in inline code
 		"Like this:\n```\n<|tool_call>call:tool_name{...}\n```\n  ```json\n  <|tool_call>call{<eos>", // shown in code blocks
+		"```\n# Two calls\n<|tool_call>call:a{...}\n<|tool_call>call:b{...}\n```<eos>",               // several in one block
+		"```go\nx\n<channel|>```\n<|tool_call>call{<eos>",                                            // block left open in a thought
 	}
 	// Each ends at the first token the grammar must refuse.
 	rejected := []string{
@@ -207,13 +210,65 @@ func TestGemma4ToolGrammar(t *testing.T) {
 		"Run `go test`<|tool_call>call{",                            // after inline code
 		"Run `cat <<EOF\n1\nEOF`<|tool_call>call{",                  // after inline code over several lines
 		"```go\nx\n```<|tool_call>call{",                            // after a code block
-		"```go\nx\n<|tool_call>call{",                               // not the first thing in a code block
+		"```go\nx\n```\n<|tool_call>call{",                          // on the line after a code block
+		"```md\n```go\nx\n```\n```\n<|tool_call>call{",              // after a block inside a block
 	}
 	for _, s := range accepted {
 		checkGemma4Grammar(t, p.ToolCallGrammar(), s, true)
 	}
 	for _, s := range rejected {
 		checkGemma4Grammar(t, p.ToolCallGrammar(), s, false)
+	}
+}
+
+// The grammar must leave a tag alone wherever the parser takes it as text, or the
+// model can't finish showing a call. A call without a name tells the two apart.
+func TestGemma4ToolGrammarMatchesParser(t *testing.T) {
+	engine, vocab := gemma4TestEngine(t)
+	tools := api.Tools{{Type: "function", Function: api.ToolFunction{Name: "f"}}}
+	pieces := []string{
+		"`", "``", "```", "```go\n", "\n```\n", "\n", " ", "(", "a", "b c", "<", "<|tool_call>", "é",
+		"<channel|>", "<|channel>thought\n", "<|tool_call>call:f{}<tool_call|>", "call:f{}<tool_call|>",
+	}
+	rng := rand.New(rand.NewSource(1))
+	seen := map[bool]int{}
+	for range 1000 {
+		var sb strings.Builder
+		for range rng.Intn(10) {
+			sb.WriteString(pieces[rng.Intn(len(pieces))])
+		}
+		text := sb.String() + "<|tool_call>call{}"
+
+		p := parsers.ParserForName("gemma4").(*parsers.Gemma4Parser)
+		p.Init(tools, &api.Message{Role: "user"}, &api.ThinkValue{Value: true})
+		var err error
+		for _, id := range gemma4Tokenize(t, vocab, text) {
+			if _, _, _, err = p.Add(vocab[id], false); err != nil {
+				break
+			}
+		}
+		if err == nil {
+			_, _, _, err = p.Add("<tool_call|>", true)
+		}
+
+		compilation, cerr := engine.prepare(nil, p.ToolCallGrammar())
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		g, cerr := compilation.resolve(t.Context())
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		refused := slices.ContainsFunc(gemma4Tokenize(t, vocab, text), func(id int32) bool { return g.m.Accept(id) != nil })
+		compilation.close()
+
+		seen[refused]++
+		if refused && err == nil {
+			t.Errorf("%q is text to the parser, but the grammar refuses it", text)
+		}
+	}
+	if seen[true] < 100 || seen[false] < 100 {
+		t.Errorf("refused %d texts and allowed %d", seen[true], seen[false])
 	}
 }
 

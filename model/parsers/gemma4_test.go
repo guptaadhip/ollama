@@ -604,12 +604,15 @@ func TestGemma4ParserQuotedCalls(t *testing.T) {
 		{"**`", true},
 		{"Like this:\n```\n", true},
 		{"1. Like this:\n   ```json\n   ", true},
+		{"Two calls:\n```\n<|tool_call>call:record{a:1}<tool_call|>\n", true},
 		{"Run `go test`", false},
 		{"Rename it to `record(`", false},
 		{"Run `cat <<EOF\n1\nEOF`", false},
 		{"A stray ` here.\n", false},
 		{"```go\nx := 1\n```", false},
+		{"```go\nx := 1\n```\n", false},
 		{"```go\nx := 1\n```\n\n", false},
+		{"```markdown\n```sh\nls\n```\n```\n", false},
 	}
 	for _, tt := range tests {
 		for _, call := range []string{"<|tool_call>call:record{}<tool_call|>", "call:record{}<tool_call|>"} {
