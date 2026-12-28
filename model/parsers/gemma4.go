@@ -281,14 +281,20 @@ func (p *Gemma4Parser) quoted(s string) bool {
 }
 
 // mentioned reports whether the text is about the tag or call between before, the
-// start of the buffer, and after. The ones gemma4 leaves by mistake have no space
-// or quote next to them.
+// start of the buffer, and after. The ones gemma4 leaves by mistake have no space,
+// quote or markup next to them.
 func (p *Gemma4Parser) mentioned(before, after string) bool {
 	last := p.last
 	if before != "" {
 		last = before[len(before)-1]
 	}
-	return strings.IndexByte(" \t\"'([{", last) >= 0 || after != "" && strings.IndexByte(" \t\r\n\"')]}", after[0]) >= 0
+	if strings.IndexByte(" \t\"'([{<=>|_", last) >= 0 {
+		return true
+	}
+	if after == "" {
+		return last == '*'
+	}
+	return strings.IndexByte(" \t\r\n\"')]}>|_", after[0]) >= 0 || last == '*' && after[0] == '*'
 }
 
 // indexUnquoted returns the start of the first tag in s that isn't quoted, or -1.
@@ -313,7 +319,7 @@ func (p *Gemma4Parser) untaggedCall(s string, done bool) (start int, complete bo
 		}
 		start += i
 		named := slices.ContainsFunc(p.untaggedStarts, func(call string) bool { return strings.HasPrefix(s[start:], call) })
-		if named && !p.quoted(s[:start]) && !p.mentioned(s[:start], "") {
+		if named && !p.quoted(s[:start]) && !p.mentioned(s[:start], "") && (done || gemma4CallContinues(s[start:])) {
 			break
 		}
 		start++
@@ -610,6 +616,38 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	}
 
 	return events, false
+}
+
+// gemma4CallContinues reports whether text that starts like a call can still turn
+// out to be one, so that the rest of a reply that only shows it isn't held back.
+func gemma4CallContinues(s string) bool {
+	args := strings.IndexByte(s, '{')
+	if key := gemma4BareKeyEnd(s, args+1); key < len(s) && s[key] != ':' && s[args+1] != '"' && s[args+1] != '}' {
+		return false
+	}
+
+	depth := 0
+	for i := args; i < len(s); i++ {
+		if s[i] == '"' || strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+			end := gemma4StringEnd(s, i)
+			if end < 0 {
+				return true
+			}
+			i = end - 1
+			continue
+		}
+		switch s[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		}
+		if depth == 0 {
+			rest := s[i+1:]
+			return strings.HasPrefix(rest, gemma4ToolCallCloseTag) || strings.HasPrefix(gemma4ToolCallCloseTag, rest)
+		}
+	}
+	return true
 }
 
 // gemma4ToolCallEnd returns the start of the call's closing tag, or -1 if it

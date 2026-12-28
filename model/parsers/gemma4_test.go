@@ -569,6 +569,7 @@ func TestGemma4ParserCallWithoutTag(t *testing.T) {
 		{"only mentioned", "Try call:record{x} next.<channel|>Done.", "Try call:record{x} next.", "Done.", 0},
 		{"never finished", "<channel|>Try call:record{x", "", "Try call:record{x", 0},
 		{"mentioned with its end", "<channel|>Write call:record{}<tool_call|> for that.", "", "Write call:record{}<tool_call|> for that.", 0},
+		{"mentioned in bold", "<channel|>**call:record{}<tool_call|>** records.", "", "**call:record{}<tool_call|>** records.", 0},
 		{"unknown tool", "<channel|>call:other{}<tool_call|>", "", "call:other{}<tool_call|>", 0},
 	}
 	for _, tt := range tests {
@@ -588,6 +589,25 @@ func TestGemma4ParserCallWithoutTag(t *testing.T) {
 			if content != tt.content || thinking != tt.thinking || len(calls) != tt.calls {
 				t.Errorf("%s, chunk size %d: content %q, thinking %q, calls %v", tt.name, size, content, thinking, calls)
 			}
+		}
+	}
+}
+
+// A reply that only shows a call without its tag isn't held back until it ends.
+func TestGemma4ParserStreamsMentionedCall(t *testing.T) {
+	for _, input := range []string{"call:record{text: 1} records a note.", "call:record{ starts a call.", "call:record{text, and so on}."} {
+		p := &Gemma4Parser{}
+		p.Init([]api.Tool{{Function: api.ToolFunction{Name: "record"}}}, nil, nil)
+		var got string
+		for _, r := range input {
+			content, _, _, err := p.Add(string(r), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got += content
+		}
+		if got != input {
+			t.Errorf("got %q of %q before the end", got, input)
 		}
 	}
 }
