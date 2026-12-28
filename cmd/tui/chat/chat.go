@@ -112,6 +112,7 @@ type chatModel struct {
 	back             goingBack
 	input            *keyInput
 	screen           *screen
+	console          *consoleInput  // on Windows
 	measure          func() tea.Msg // the size of the window now
 	located          time.Time      // when the terminal was last asked where its cursor is
 	colors           terminalColors
@@ -140,7 +141,10 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 	m.loadTranscript(initial, m.header())
 
 	options := []tea.ProgramOption{tea.WithoutRenderer(), tea.WithContext(ctx), tea.WithoutSignalHandler()}
-	if interactiveTerminal() {
+	if m.console = newConsoleInput(); m.console != nil {
+		m.input = &keyInput{from: m.console}
+		options = append(options, tea.WithInput(&plainKeys{from: m.input}))
+	} else if interactiveTerminal() {
 		m.input = &keyInput{File: os.Stdin, kitty: kittyTerminal()}
 		options = append(options, tea.WithInput(m.input))
 	}
@@ -149,7 +153,7 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 	m.screen.title = "ollama - " + tui.TerminalText(filepath.Base(shortPath(m.state.Dir)))
 	if m.input != nil {
 		m.input.send = p.Send
-		m.screen.focus, m.screen.kitty, m.screen.atEnd = true, m.input.kitty, m.input.kitty
+		m.screen.focus, m.screen.kitty, m.screen.atEnd = m.console == nil, m.input.kitty, m.input.kitty
 		go watchTheme(ctx, func() { p.Send(themeMsg{}) })
 	}
 
@@ -171,8 +175,9 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 	}
 	defer m.screen.release()
 	m.Update(terminalSize())
-	watchSize(func() { p.Send(terminalSize()) })
+	watchSize(m.console, func() { p.Send(terminalSize()) })
 	_, err := p.Run()
+	m.console.pause()
 	m.letGo()
 	select {
 	case sig := <-ended:
@@ -211,7 +216,10 @@ func (m *chatModel) letGo() {
 
 // handOff gives the terminal to run, which blocks, and takes it back.
 func (m *chatModel) handOff(run func() error, then func(error) tea.Msg) tea.Cmd {
-	return tea.Exec(handedOff{m, run}, then)
+	return tea.Sequence(func() tea.Msg {
+		m.console.pause()
+		return nil
+	}, tea.Exec(handedOff{m, run}, then))
 }
 
 type handedOff struct {
@@ -225,6 +233,7 @@ func (h handedOff) Run() error {
 	if again := h.m.screen.acquire(); err == nil {
 		err = again
 	}
+	h.m.console.resume()
 	return err
 }
 
@@ -405,10 +414,6 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.input != nil {
 			m.screen.locate = true
-		} else if row, ok := m.screen.cursorRow(); ok {
-			m.screen.settling = false
-			m.transcript.asked(m.screen.back)
-			m.transcript.found(row)
 		}
 	case placeMsg:
 		if v.width == 0 || v.width == m.screen.width && v.height == m.screen.height {

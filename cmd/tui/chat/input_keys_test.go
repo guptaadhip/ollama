@@ -1,9 +1,12 @@
 package chat
 
 import (
+	"io"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -128,4 +131,55 @@ func TestLeaveWaitsForTheCursorAnswer(t *testing.T) {
 	if m.leave(tea.Quit)() != tea.Quit() {
 		t.Fatal("still waiting after the answer")
 	}
+}
+
+// Bubble Tea gets nothing but ASCII, and everything still comes in order.
+func TestPlainKeys(t *testing.T) {
+	typed := "ab\x1b[A" + "é👍c" + "\x1bö" + "\x1b[200~one\ré\x1b[Btwo\x1b[201~" + "\x1b[1;5D" + strings.Repeat("x", 600) + "日" + strings.Repeat("\x1b[C", 200) + "\x1b"
+	for _, size := range []int{1, 3, 7, 4096} {
+		var got strings.Builder
+		in := &plainKeys{from: &keyInput{from: iotest.OneByteReader(strings.NewReader(typed)), kitty: true}}
+		if size > 1 {
+			in.from.from = &chunks{typed, size}
+		}
+		in.from.send = func(msg tea.Msg) {
+			key := msg.(tea.KeyMsg)
+			switch text := string(key.Runes); {
+			case key.Paste:
+				got.WriteString(ansi.BracketedPasteStart + text + ansi.BracketedPasteEnd)
+			case key.Alt:
+				got.WriteString("\x1b" + text)
+			default:
+				got.WriteString(text)
+			}
+		}
+		for {
+			buf := make([]byte, 256)
+			n, err := in.Read(buf)
+			if err != nil {
+				break
+			}
+			if n == len(buf) || strings.ContainsFunc(string(buf[:n]), func(r rune) bool { return r > '~' }) {
+				t.Fatalf("Bubble Tea read %q", buf[:n])
+			}
+			got.Write(buf[:n])
+		}
+		if want := strings.TrimSuffix(typed, "\x1b"); strings.TrimSuffix(got.String(), "\x1b") != want {
+			t.Fatalf("in reads of %d: %q", size, got.String())
+		}
+	}
+}
+
+type chunks struct {
+	text string
+	size int
+}
+
+func (c *chunks) Read(buf []byte) (int, error) {
+	if c.text == "" {
+		return 0, io.EOF
+	}
+	n := copy(buf[:min(c.size, len(buf))], c.text)
+	c.text = c.text[n:]
+	return n, nil
 }

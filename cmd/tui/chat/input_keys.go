@@ -2,6 +2,7 @@ package chat
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 // Keep the terminal file descriptor available for raw mode and interruptible reads.
 type keyInput struct {
 	*os.File
+	from io.Reader // instead of the file
 	colorAnswers
 	kitty   bool
 	paste   bool
@@ -54,7 +56,11 @@ func (in *keyInput) Read(buf []byte) (int, error) {
 	if start == len(buf) {
 		return start, nil
 	}
-	n, err := in.File.Read(buf[start:])
+	from := in.from
+	if from == nil {
+		from = in.File
+	}
+	n, err := from.Read(buf[start:])
 	if err != nil {
 		return start + n, err
 	}

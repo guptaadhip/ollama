@@ -19,6 +19,11 @@ func rawTerminal() (func(), error) {
 		return nil, err
 	}
 	undo := func() { _ = term.Restore(in, before) }
+	// Special keys and pastes come as text, the way they do on Unix.
+	if err := windows.SetConsoleMode(windows.Handle(in), windows.ENABLE_WINDOW_INPUT|windows.ENABLE_EXTENDED_FLAGS|windows.ENABLE_VIRTUAL_TERMINAL_INPUT); err != nil {
+		undo()
+		return nil, err
+	}
 	var mode uint32
 	if err := windows.GetConsoleMode(out, &mode); err != nil {
 		return undo, nil
@@ -30,19 +35,11 @@ func rawTerminal() (func(), error) {
 	}, nil
 }
 
-// Bubble Tea reports the size on Windows, where it comes with the keys.
-func watchSize(func()) {}
-
-func (s *screen) cursorRow() (int, bool) {
-	if s == nil {
-		return 0, false
+// On Windows a new size comes with the keys.
+func watchSize(in *consoleInput, changed func()) {
+	if in != nil {
+		in.resized = changed
 	}
-	s.drain()
-	var info windows.ConsoleScreenBufferInfo
-	if windows.GetConsoleScreenBufferInfo(windows.Handle(os.Stdout.Fd()), &info) != nil {
-		return 0, false
-	}
-	return int(info.CursorPosition.Y - info.Window.Top), true
 }
 
 func suspend() error { return nil } // There's no shell job to come back from.

@@ -118,7 +118,7 @@ func (m *chatModel) followTheme() tea.Cmd {
 }
 
 func (m *chatModel) askForColors() {
-	if m.input == nil || m.watching.leaving || m.input.waiting() {
+	if m.input == nil || !m.screen.focus || m.watching.leaving || m.input.waiting() {
 		return
 	}
 	m.input.asked.Store(time.Now().UnixNano())

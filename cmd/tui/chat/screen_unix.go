@@ -24,7 +24,7 @@ func rawTerminal() (func(), error) {
 	return func() { _ = term.Restore(in, before) }, nil
 }
 
-func watchSize(changed func()) {
+func watchSize(_ *consoleInput, changed func()) {
 	resized := make(chan os.Signal, 1)
 	signal.Notify(resized, syscall.SIGWINCH)
 	go func() {
@@ -33,9 +33,6 @@ func watchSize(changed func()) {
 		}
 	}()
 }
-
-// On Unix the terminal answers where the cursor is, along with the keys.
-func (*screen) cursorRow() (int, bool) { return 0, false }
 
 // suspend stops the program until the shell brings it back.
 func suspend() error {

@@ -48,12 +48,9 @@ func (m *transcript) historyKey(k tea.KeyMsg) tea.Cmd {
 	}
 	m.history = nil
 	m.steps = append(m.steps, step{page: -1})
-	return tea.DisableMouse
+	return nil
 }
 
 // Only capture the wheel on the full screen. Normal scrollback and selection
-// stay with the terminal while chatting. Bubble Tea reads the mouse on Windows.
-func (m *transcript) enterReader() tea.Cmd {
-	m.steps = append(m.steps, step{page: 1, wheel: true})
-	return tea.EnableMouseCellMotion
-}
+// stay with the terminal while chatting.
+func (m *transcript) enterReader() { m.steps = append(m.steps, step{page: 1, wheel: true}) }

@@ -414,7 +414,8 @@ func (m *chatModel) readFrom(i int) tea.Cmd {
 	t.history = h
 	m.layoutHistory()
 	h.scroll = clamp(len(h.lines)-len(above)-h.rows, 0, h.limit())
-	return t.enterReader()
+	t.enterReader()
+	return nil
 }
 
 // loadedBlock draws an entry of a loaded conversation as it looked live.
