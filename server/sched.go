@@ -611,12 +611,13 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			// we predict it won't fit, evict before spawning.
 			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
 				freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
-				// Use 80% of free memory as threshold to leave headroom.
-				if predictedForLoad > freeMemory*80/100 {
+				reserve := placementReserve(loadGpus)
+				if predictedForLoad+reserve > freeMemory {
 					slog.Info("llama-server model predicted to exceed available memory, evicting",
 						"predicted", format.HumanBytes2(predictedForLoad),
 						"predicted_num_ctx", predictedCtx,
 						"num_batch", launchOpts.NumBatch,
+						"reserve", format.HumanBytes2(reserve),
 						"available", format.HumanBytes2(freeMemory),
 						"gpu_free", format.HumanBytes2(gpuFreeMemory),
 						"system_free", format.HumanBytes2(systemInfo.FreeMemory),
@@ -628,6 +629,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					"predicted", format.HumanBytes2(predictedForLoad),
 					"predicted_num_ctx", predictedCtx,
 					"num_batch", launchOpts.NumBatch,
+					"reserve", format.HumanBytes2(reserve),
 					"available", format.HumanBytes2(freeMemory),
 					"gpu_free", format.HumanBytes2(gpuFreeMemory),
 					"system_free", format.HumanBytes2(systemInfo.FreeMemory),
@@ -1181,6 +1183,28 @@ func availableMemoryForGPU(systemInfo ml.SystemInfo, gpu ml.DeviceInfo) uint64 {
 	}
 
 	return gpu.FreeMemory
+}
+
+// placementReserve returns the memory to hold back from a pre-flight fit
+// decision, on top of what PredictServerVRAM accounts for.
+//
+// Two things are reserved. Each device keeps its own floor, MinimumMemory, the
+// slack the backend needs beyond the buffers it reports. On top of that sits
+// OLLAMA_GPU_OVERHEAD, which exists so an operator can hold back memory for
+// whatever else shares the device — a desktop compositor, another process —
+// and which the fit decision would otherwise ignore.
+//
+// The reserve is additive because what it covers is: the compute and output
+// buffers PredictServerVRAM leaves out do not grow with the memory a host
+// happens to have free. A proportional margin, which this replaces, reserved
+// 20% of free memory, so it held back far too much on a large host while
+// leaving a small one short.
+func placementReserve(gpus []ml.DeviceInfo) uint64 {
+	var minimum uint64
+	for _, gpu := range gpus {
+		minimum += gpu.MinimumMemory()
+	}
+	return minimum + envconfig.GpuOverhead()
 }
 
 func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {

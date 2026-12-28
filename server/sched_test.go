@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1547,6 +1548,73 @@ func TestSchedLlamaServerEvictsWhenVRAMInsufficient(t *testing.T) {
 
 	needEvict := s.load(scenario.req, systemInfo, gpus, true)
 	require.True(t, needEvict, "expected eviction when predicted VRAM exceeds free memory")
+}
+
+// fitScenario runs the pre-flight fit decision for a model of modelSize
+// against a device with freeMemory free, and reports whether it asked for an
+// eviction.
+func fitScenario(t *testing.T, freeMemory, modelSize uint64) bool {
+	t.Helper()
+	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer done()
+	s := InitScheduler(ctx)
+	s.waitForRecovery = 10 * time.Millisecond
+	s.getGpuFn = func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+		g := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "Metal"}}
+		g.TotalMemory = 128 * format.GigaByte
+		g.FreeMemory = freeMemory
+		return []ml.DeviceInfo{g}
+	}
+	s.getSystemInfoFn = getSystemInfoFn
+	s.loadedMu.Lock()
+	s.loaded["existing-model"] = &runnerRef{
+		llama:    &mockLlm{modelPath: "existing"},
+		modelKey: "existing-model",
+	}
+	s.loadedMu.Unlock()
+	scenario := newScenarioRequest(t, ctx, "llama-server-model", modelSize, nil, nil)
+	s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		return &mockLlm{modelPath: model}, nil
+	}
+	systemInfo := getSystemInfoFn()
+	return s.load(scenario.req, systemInfo, s.getGpuFn(ctx, nil), true)
+}
+
+// A model that fits with room to spare is not a reason to evict anything. The
+// proportional margin this replaced held back 20% of free memory, so on a host
+// with a lot of it a model well inside the real headroom still lost the gate.
+func TestSchedLlamaServerFitsWithLargeHeadroom(t *testing.T) {
+	// 8 GiB model, 40 GiB free: 32 GiB spare, far beyond any reserve.
+	// Under the old gate the threshold was 32 GiB of free memory and the model
+	// plus its KV cache could still land above it.
+	if fitScenario(t, 40*format.GigaByte, 8*format.GigaByte) {
+		t.Error("evicted a model that fits with 32 GiB to spare")
+	}
+}
+
+// The floor still applies: a device with less free memory than MinimumMemory
+// cannot take another model, however small the prediction.
+func TestSchedLlamaServerReserveKeepsDeviceFloor(t *testing.T) {
+	// 256 MiB free is under the 512 MiB Metal floor, so even the tiny test
+	// model must not be squeezed in.
+	if !fitScenario(t, 256*format.MebiByte, format.GigaByte) {
+		t.Error("ignored the device minimum and let the model fill free memory")
+	}
+}
+
+// OLLAMA_GPU_OVERHEAD is documented as reserving VRAM per GPU. The pre-flight
+// fit decision used to ignore it, so memory held back for anything else
+// sharing the device was handed to the model anyway.
+func TestSchedLlamaServerReserveHonoursGpuOverhead(t *testing.T) {
+	const free = 4 * format.GigaByte
+	if fitScenario(t, free, format.GigaByte) {
+		t.Fatal("expected the model to fit before any overhead is reserved")
+	}
+	// Hold back more than the device has free; nothing may be placed on it.
+	t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(8*format.GigaByte, 10))
+	if !fitScenario(t, free, format.GigaByte) {
+		t.Error("OLLAMA_GPU_OVERHEAD did not reserve memory in the fit decision")
+	}
 }
 
 func TestSchedLlamaServerExplicitPartialNumGPUSkipsFullFitEviction(t *testing.T) {
