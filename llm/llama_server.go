@@ -3094,20 +3094,15 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 // PredictServerVRAM estimates VRAM usage for a model without spawning llama-server.
 // Uses model file size as a proxy for weights plus a rough KV cache estimate.
 // This is intentionally conservative — it overestimates to avoid VRAM contention.
-func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
+func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx, numParallel, numBatch int) uint64 {
 	weights := modelFileSize(modelPath, f)
 
-	// KV cache: 2 (K+V) * layers * kv_heads * head_dim * context * 2 bytes (f16)
-	layers := f.KV().BlockCount()
-	kvHeads := f.KV().HeadCountKVMin()
-	if kvHeads == 0 {
-		kvHeads = 1
-	}
-	headDim := uint64(0)
-	if f.KV().HeadCountMax() > 0 {
-		headDim = f.KV().EmbeddingLength() / f.KV().HeadCountMax()
-	}
-	kvCache := 2 * layers * kvHeads * headDim * uint64(numCtx) * 2
+	slots := max(numParallel, 1)
+	contextPerSeq := uint64(numCtx) / uint64(slots)
+
+	kvCacheType := strings.ToLower(envconfig.KvCacheType())
+	kvCache := f.KV().KVCacheSize(contextPerSeq, slots, uint64(max(numBatch, 0)), kvCacheType)
+	kvCache += f.KV().DraftKVCacheSize(contextPerSeq, slots)
 
 	return weights + kvCache
 }
