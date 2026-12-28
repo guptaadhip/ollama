@@ -118,7 +118,7 @@ func (m *chatModel) followTheme() tea.Cmd {
 }
 
 func (m *chatModel) askForColors() {
-	if m.input == nil || !m.screen.focus || m.watching.leaving || m.input.waiting() {
+	if m.input == nil || !m.screen.focus || m.watching.leaving || m.input.colorAnswers.waiting() {
 		return
 	}
 	m.input.asked.Store(time.Now().UnixNano())
@@ -129,15 +129,11 @@ func (m *chatModel) askForColors() {
 // reads the terminal next.
 func (m *chatModel) leave(next tea.Cmd) tea.Cmd {
 	m.watching.leaving = true
-	asked := m.located
-	waiting := func() bool {
-		return m.input != nil && (m.input.waiting() || m.input.places.Load() > 0 && time.Since(asked) < answerTakes)
-	}
-	if !waiting() {
+	if !m.input.waiting() {
 		return next
 	}
 	return tea.Sequence(func() tea.Msg {
-		for waiting() {
+		for m.input.waiting() {
 			time.Sleep(5 * time.Millisecond)
 		}
 		return nil
@@ -146,8 +142,9 @@ func (m *chatModel) leave(next tea.Cmd) tea.Cmd {
 
 func (m *chatModel) recolor(c terminalColors) {
 	if c != m.colors {
-		m.colors, m.transcript.faded = c, true
+		m.colors = c
 		c.use()
+		m.transcript.recolor()
 	}
 }
 
@@ -160,8 +157,12 @@ type colorAnswers struct {
 }
 
 func (t *colorAnswers) waiting() bool {
-	at := t.asked.Load()
-	return at != 0 && time.Since(time.Unix(0, at)) < answerTakes
+	return recent(t.asked.Load())
+}
+
+// recent reports whether an answer asked for then can still come.
+func recent(asked int64) bool {
+	return asked != 0 && time.Since(time.Unix(0, asked)) < answerTakes
 }
 
 // take reads an answer from the start of buf. More of it can still be on its way.

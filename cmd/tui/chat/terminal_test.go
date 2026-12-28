@@ -4,7 +4,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -347,11 +346,4 @@ func firstDifference(a, b []string) int {
 func around(rows []string, at int) string {
 	from := max(0, at-3)
 	return strings.Join(slices.Clone(rows[min(from, len(rows)):min(len(rows), at+4)]), "\n")
-}
-
-func cutAt(text string, n int) string {
-	for n < len(text) && !utf8.RuneStart(text[n]) {
-		n++
-	}
-	return text[:min(n, len(text))]
 }

@@ -83,7 +83,7 @@ type Clear struct{}
 
 func (Clear) apply(m *chatModel) tea.Cmd {
 	m.transcript.load(nil, m.state.WordWrap, m.header())
-	m.transcript.below, m.transcript.wipe = m.layout.height, true
+	m.transcript.clearScreen()
 	m.sent, m.back = nil, goingBack{}
 	return nil
 }
@@ -114,7 +114,6 @@ type chatModel struct {
 	screen           *screen
 	console          *consoleInput  // on Windows
 	measure          func() tea.Msg // the size of the window now
-	located          time.Time      // when the terminal was last asked where its cursor is
 	colors           terminalColors
 	watching         watching
 	pendingEffort    string
@@ -157,25 +156,15 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 		go watchTheme(ctx, func() { p.Send(themeMsg{}) })
 	}
 
-	ended := make(chan os.Signal, 1)
-	signal.Notify(ended, endSignals...)
+	ended := cancelOnSignal(ctx, cancel)
 	defer signal.Stop(ended)
-	go func() {
-		select {
-		case sig := <-ended:
-			signal.Reset(sig) // A second one doesn't wait.
-			ended <- sig
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 
 	if err := m.screen.acquire(); err != nil {
 		return err
 	}
-	defer m.screen.release()
+	defer m.screen.close()
 	m.Update(terminalSize())
-	watchSize(m.console, func() { p.Send(terminalSize()) })
+	watchSize(ctx, m.console, func() { p.Send(terminalSize()) })
 	_, err := p.Run()
 	m.console.pause()
 	m.letGo()
@@ -185,6 +174,23 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 	default:
 	}
 	return err
+}
+
+// cancelOnSignal cancels when the program is told to end. It leaves the signal in
+// the channel, for when the terminal is back in order.
+func cancelOnSignal(ctx context.Context, cancel func()) chan os.Signal {
+	ended := make(chan os.Signal, 1)
+	signal.Notify(ended, endSignals...)
+	go func() {
+		select {
+		case sig := <-ended:
+			signal.Reset(sig) // A second one doesn't wait.
+			ended <- sig
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ended
 }
 
 // frameMsg comes when a frame that had to wait can be drawn.
@@ -366,8 +372,7 @@ func (m *chatModel) draw() (cmd tea.Cmd) {
 	m.screen.do(m.transcript.take()...)
 	asks := m.screen.locate && !m.transcript.reading() && m.transcript.history == nil
 	if asks {
-		m.input.places.Add(1)
-		m.located = time.Now()
+		m.input.askPlace()
 	}
 	if m.screen.draw(rows); asks {
 		m.transcript.asked(m.screen.back)
@@ -400,7 +405,7 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.screen != nil {
 			m.screen.resize(v.Width, v.Height)
 		}
-		m.transcript.lost()
+		m.transcript.lost(m.layout.height)
 		if m.transcript.history != nil {
 			m.layoutHistory()
 		}
@@ -418,7 +423,7 @@ func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case placeMsg:
 		if v.width == 0 || v.width == m.screen.width && v.height == m.screen.height {
 			m.screen.settling = false
-			m.transcript.found(v.row)
+			m.transcript.placed(v.row)
 		}
 	case tea.MouseMsg:
 		m.scrollWheel(v)
@@ -694,7 +699,7 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		m.composer.drop()
 	case "ctrl+l":
 		m.transcript.leftScreen()
-		m.transcript.wipe, m.transcript.below = true, m.layout.height
+		m.transcript.clearScreen()
 	case "ctrl+r":
 		return m.dispatch(Input{Text: "/model"}, false)
 	case "ctrl+g":

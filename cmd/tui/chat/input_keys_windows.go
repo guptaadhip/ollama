@@ -66,25 +66,34 @@ func (in *consoleInput) Read(buf []byte) (int, error) {
 		if err := in.take(); err != nil {
 			return 0, err
 		}
-		// An escape can be a key, or the start of a longer one. Letting go of a key
-		// counts as input too, so look until there's a letter.
-		for until := time.Now().Add(25 * time.Millisecond); bytes.HasSuffix(in.text, []byte{'\x1b'}); {
-			left := time.Until(until)
-			if left <= 0 {
-				break
-			}
-			if event, err := windows.WaitForSingleObject(in.keys, uint32(left/time.Millisecond)+1); err != nil || event != windows.WAIT_OBJECT_0 {
-				break
-			}
-			if err := in.take(); err != nil {
-				return 0, err
-			}
+		if err := in.finishEscape(); err != nil {
+			return 0, err
 		}
 	}
 	n := copy(buf, in.text)
 	in.text = in.text[n:]
 	return n, nil
 }
+
+// finishEscape waits a moment after an escape, which is a key of its own or the
+// start of a longer one. Letting go of a key counts as input too, so it looks until
+// there's a letter.
+func (in *consoleInput) finishEscape() error {
+	until := time.Now().Add(25 * time.Millisecond)
+	for bytes.HasSuffix(in.text, []byte{'\x1b'}) && time.Now().Before(until) {
+		left := time.Until(until)/time.Millisecond + 1
+		if event, err := windows.WaitForSingleObject(in.keys, uint32(left)); err != nil || event != windows.WAIT_OBJECT_0 {
+			return err
+		}
+		if err := in.take(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Here Read already waited for the rest.
+func (*keyInput) escapeContinues() bool { return false }
 
 // inputRecord is an INPUT_RECORD with a key in it.
 type inputRecord struct {

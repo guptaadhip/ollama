@@ -3,6 +3,7 @@
 package chat
 
 import (
+	"context"
 	"os"
 	"os/signal"
 	"syscall"
@@ -24,12 +25,18 @@ func rawTerminal() (func(), error) {
 	return func() { _ = term.Restore(in, before) }, nil
 }
 
-func watchSize(_ *consoleInput, changed func()) {
+func watchSize(ctx context.Context, _ *consoleInput, changed func()) {
 	resized := make(chan os.Signal, 1)
 	signal.Notify(resized, syscall.SIGWINCH)
 	go func() {
-		for range resized {
-			changed()
+		defer signal.Stop(resized)
+		for {
+			select {
+			case <-resized:
+				changed()
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 }

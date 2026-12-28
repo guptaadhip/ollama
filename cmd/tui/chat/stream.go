@@ -25,23 +25,20 @@ type transcript struct {
 	history    *historyView
 	page       *textPage
 
-	blocks             []block
-	steps              []step // for the next frame
-	done               int    // how many blocks were printed
-	show               showing
-	stale              bool // what's printed has to be drawn again
-	size               layout
-	wrapsBands         bool     // Ghostty wraps the color of a band like text
-	view               []string // the live view as it was last drawn
-	height             int      // rows above the live view, since the start
-	since, least, down int      // what happened to it since the terminal was asked where it is
-	below              int      // rows from its start to the end of the screen, at least
-	resized            bool     // text on screen needs the new width
-	faded              bool     // text on screen needs its new colors
-	echoed             bool     // the last message was a command
-	erase              int      // rows to clear before the next print
-	wipe               bool     // clear the screen before the next print
-	waiting            bool     // for an answer
+	blocks     []block
+	steps      []step // for the next frame
+	done       int    // how many blocks were printed
+	show       showing
+	stale      bool // what's printed has to be drawn again
+	size       layout
+	wrapsBands bool // Ghostty wraps the color of a band like text
+	position        // of the live view
+	resized    bool // text on screen needs the new width
+	faded      bool // text on screen needs its new colors
+	echoed     bool // the last message was a command
+	erase      int  // rows to clear before the next print
+	wipe       bool // clear the screen before the next print
+	waiting    bool // for an answer
 }
 
 type liveResponse struct {
@@ -81,7 +78,7 @@ func (m *transcript) printBlock(text string) { m.add(plain(text)) }
 // load returns where each message from the person starts.
 func (m *transcript) load(messages []api.Message, wordWrap bool, before ...block) (starts []sent) {
 	m.print() // An answer can still be on its way to the scrollback.
-	*m = transcript{size: m.size, steps: m.steps, wrapsBands: m.wrapsBands, view: m.view, height: m.height, below: m.below, show: m.show, blocks: before}
+	*m = transcript{size: m.size, steps: m.steps, wrapsBands: m.wrapsBands, position: m.position, show: m.show, blocks: before}
 	for _, entry := range entriesFromMessages(messages) {
 		if last := len(m.blocks) - 1; entry.folds() && last >= 0 && m.blocks[last].steps != nil {
 			m.blocks[last].steps = append(m.blocks[last].steps, entry)
@@ -109,7 +106,9 @@ func (m *transcript) user(raw string) {
 
 func (m *transcript) commandText(text string) {
 	reply := plain(tui.TerminalText(text))
-	reply.joins = m.echoed
+	if m.echoed {
+		reply.gap = noRow
+	}
 	m.add(reply)
 }
 
@@ -138,11 +137,18 @@ func (m *transcript) finish(text string, err error, s State) {
 	m.printBlock(message)
 }
 
+// recolor draws what's on screen again, and forgets rows with the old colors.
+func (m *transcript) recolor() {
+	m.faded = true
+	m.live.answer.table = nil
+	m.live.thinking.rows, m.live.thinking.read = nil, 0
+}
+
 // reflow lays out what's still being written. Only what fits is needed.
 func (m *transcript) reflow(s State) {
 	width, limit := m.size.width-gutter, m.size.height
 	m.live.lines = nil
-	if !s.HideThinking && !s.SuppressThinking {
+	if m.live.thinking.all.Len() > 0 && !s.HideThinking && !s.SuppressThinking {
 		m.live.lines = m.live.thinking.lines(width, limit)
 	}
 	if m.live.answer.all.Len() > 0 {

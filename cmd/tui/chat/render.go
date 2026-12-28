@@ -31,7 +31,7 @@ func (m *chatModel) frame() []string {
 		above = t.live.above()
 	}
 	rows = append(above, rows...)
-	t.drawn(rows)
+	t.drawn(len(rows))
 	return rows
 }
 

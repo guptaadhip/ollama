@@ -138,7 +138,7 @@ func (t *transcript) fade(from int) {
 // repaint draws the blocks on screen again, in place.
 func (t *transcript) repaint() {
 	t.faded = false
-	room, up := t.room(), 0
+	room, up := t.room(t.size.height), 0
 	var rows []string
 screen:
 	for i := t.done - 1; i >= 0 && !t.blocks[i].past; i-- {
@@ -166,7 +166,7 @@ screen:
 func (t *transcript) cut(s sent) {
 	t.print() // While what's on screen is still what the blocks say.
 	for i := t.done - 1; i >= s.blocks && !t.blocks[i].past; i-- {
-		_, rows := t.blocks[i].fits(t.room()-t.erase, t.size.width+1)
+		_, rows := t.blocks[i].fits(t.room(t.size.height)-t.erase, t.size.width+1)
 		if t.erase += rows; t.blocks[i].cut {
 			break
 		}

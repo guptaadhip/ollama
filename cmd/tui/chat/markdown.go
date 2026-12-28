@@ -142,13 +142,6 @@ func markdownSection(rows []string) []string {
 	return append(rows, "", "")
 }
 
-// startsSection reports whether text opens with a heading or a line.
-func startsSection(text string) bool {
-	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
-	_, heading := markdownHeading(line)
-	return heading || markdownThematicBreak(line)
-}
-
 func markdownHeading(line string) (string, bool) {
 	if !strings.HasPrefix(line, "#") {
 		return "", false
@@ -757,7 +750,7 @@ func (r markdownRenderer) openBlock(source []string, language string) []string {
 	lines := strings.Split(strings.ReplaceAll(strings.Join(source, "\n"), "\t", "    "), "\n")
 	done, last := lines[:len(lines)-1], lines[len(lines)-1]
 	writing, _ := colorCode(language, last)
-	rows := append(slices.Clone(r.live.color(language, done)), writing)
+	rows := append(r.live.color(language, done), writing)
 	return wrapHighlightedMarkdownCode(strings.Join(rows, "\n"), max(1, r.width))
 }
 

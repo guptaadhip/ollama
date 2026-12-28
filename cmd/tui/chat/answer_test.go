@@ -3,8 +3,10 @@ package chat
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
@@ -128,6 +130,87 @@ func TestStreamedAnswerMatchesWholeAnswer(t *testing.T) {
 			at := firstDifference(a, b)
 			t.Fatalf("seed %d, width %d, wrap %v, row %d:\n%s\n\nwant:\n%s\n\nfrom %q", seed, width, wrap, at, around(a, at), around(b, at), answer)
 		}
+	}
+}
+
+// While it's written, an answer looks the way it would if this were all of it.
+func TestAnswerIsRightAtEveryStep(t *testing.T) {
+	profile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(profile)
+	for seed := range int64(40) {
+		r := rand.New(rand.NewSource(seed))
+		answer := sampleAnswer(r)
+		m := chatModel{layout: newLayout(150, 200), turn: testTurn(t), state: State{Preferences: Preferences{WordWrap: true}}}
+		m.transcript.size = m.layout
+		for at := 0; at < len(answer); {
+			to := min(len(answer), at+1+r.Intn(9))
+			for to < len(answer) && !utf8.RuneStart(answer[to]) {
+				to++
+			}
+			m.transcript.event(agent.Event{Payload: &agent.MessageDelta{Content: answer[at:to]}}, m.state)
+			at = to
+			m.frame()
+			shown := m.transcript.all(m.layout.width)
+			if len(m.transcript.live.lines) > 0 {
+				shown = slices.Concat(shown, m.transcript.live.above(), hang(m.transcript.live.lines))
+			}
+			got := stripChatANSI(gaps(shown))
+			want := stripChatANSI(gaps(hang(strings.Split(renderAnswer(closeMarks(answer[:at]), m.layout.width-gutter, false, nil), "\n"))))
+			if got != want {
+				a, b := strings.Split(got, "\n"), strings.Split(want, "\n")
+				row := firstDifference(a, b)
+				t.Fatalf("seed %d, after %q, row %d:\n%s\n\nwant:\n%s", seed, answer[max(0, at-60):at], row, around(a, row), around(b, row))
+			}
+		}
+	}
+}
+
+// Only the end of a paragraph is laid out again, and it still looks the same.
+func TestLongParagraph(t *testing.T) {
+	for seed := range int64(6) {
+		r := rand.New(rand.NewSource(seed))
+		words := []string{"the", "answer", "**keeps", "its**", "`place`", "while", "_more_", "arrives", "日本語", "👍", "[here](https://ollama.com)", "a*b", "1.5", "|"}
+		m := chatModel{layout: newLayout(40+r.Intn(60), 12), turn: testTurn(t), state: State{Preferences: Preferences{WordWrap: true}}}
+		m.transcript.size = m.layout
+		var text strings.Builder
+		text.WriteString("Text")
+		m.transcript.event(agent.Event{Payload: &agent.MessageDelta{Content: "Text"}}, m.state)
+		for range 1500 {
+			word := " " + words[r.Intn(len(words))]
+			text.WriteString(word)
+			m.transcript.event(agent.Event{Payload: &agent.MessageDelta{Content: word}}, m.state)
+			m.frame()
+		}
+		got := m.transcript.live.lines
+		want := strings.Split(renderAnswer(closeMarks(text.String()), m.layout.width-gutter, false, nil), "\n")
+		if len(got) < 12 || !slices.Equal(got[len(got)-12:], want[len(want)-12:]) {
+			t.Fatalf("seed %d: %q, want %q", seed, got[max(0, len(got)-12):], want[len(want)-12:])
+		}
+		if len(got) > 100 {
+			t.Fatalf("seed %d: %d rows are kept", seed, len(got))
+		}
+	}
+}
+
+func TestLiveTableFollowsTheTheme(t *testing.T) {
+	profile, dark := lipgloss.ColorProfile(), lipgloss.HasDarkBackground()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer func() { lipgloss.SetColorProfile(profile); lipgloss.SetHasDarkBackground(dark) }()
+	rows := func(dark bool) []string {
+		lipgloss.SetHasDarkBackground(dark)
+		m := chatModel{layout: newLayout(60, 30), turn: testTurn(t), state: State{Preferences: Preferences{WordWrap: true}}}
+		m.transcript.size = m.layout
+		for _, text := range []string{"| `a` | b |\n|---|---|\n| `c` | d |\n", "| `e` | f |\n"} {
+			m.transcript.event(agent.Event{Payload: &agent.MessageDelta{Content: text}}, m.state)
+			m.frame()
+			lipgloss.SetHasDarkBackground(false)
+			m.transcript.recolor()
+		}
+		return m.transcript.live.lines
+	}
+	if got, want := rows(true), rows(false); !slices.Equal(got, want) {
+		t.Fatalf("kept the old colors: %q, want %q", got, want)
 	}
 }
 

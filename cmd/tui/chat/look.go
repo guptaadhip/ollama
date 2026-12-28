@@ -511,7 +511,7 @@ func (m *chatModel) wait() {
 // header opens a conversation with where Ollama will be working.
 func (m *chatModel) header() block {
 	dir := tui.TerminalText(shortPath(m.state.Dir))
-	return block{joins: true, make: func(width int) string {
+	return block{gap: noRow, make: func(width int) string {
 		name := bold.Render("Ollama")
 		at := func(room int) string { // The end of a path says the most.
 			if over := lipgloss.Width(dir) - room; over > 0 {

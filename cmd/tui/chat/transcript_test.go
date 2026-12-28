@@ -205,7 +205,7 @@ func TestThinkingToggleLeavesPartiallyVisibleOutputAlone(t *testing.T) {
 	chat.add(block{steps: []chatEntry{{role: "tool", detail: "read", status: agent.ToolStatusDone, content: strings.Repeat("numbered line\n", 64)}}})
 	chat.add(plain("all done"))
 	chat.print()
-	chat.drawn([]string{"prompt"})
+	chat.drawn(1)
 	chat.take()
 	for range 2 {
 		chat.show.thinking = !chat.show.thinking

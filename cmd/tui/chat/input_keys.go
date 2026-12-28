@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -20,7 +21,19 @@ type keyInput struct {
 	paste   bool
 	pending []byte
 	places  atomic.Int32 // how many answers about the cursor are on their way
+	placed  atomic.Int64 // when the last of them was asked for
 	at      placeMsg
+}
+
+// askPlace is for when the terminal is about to be asked where its cursor is.
+func (in *keyInput) askPlace() {
+	in.places.Add(1)
+	in.placed.Store(time.Now().UnixNano())
+}
+
+// waiting reports whether the terminal still has something to answer.
+func (in *keyInput) waiting() bool {
+	return in != nil && (in.colorAnswers.waiting() || in.places.Load() > 0 && recent(in.placed.Load()))
 }
 
 // placeMsg is where the cursor is, in a window of this size. Some terminals

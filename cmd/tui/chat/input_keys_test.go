@@ -118,10 +118,10 @@ func TestColorAnswersAreNotTyped(t *testing.T) {
 
 // An answer about the cursor would be typed into the shell if the chat left first.
 func TestLeaveWaitsForTheCursorAnswer(t *testing.T) {
-	m := &chatModel{input: &keyInput{}, located: time.Now()}
+	m := &chatModel{input: &keyInput{}}
 	m.input.send = func(tea.Msg) {}
-	m.input.places.Store(1)
-	if m.leave(tea.Quit)().(tea.Msg) == tea.Quit() {
+	m.input.askPlace()
+	if m.leave(tea.Quit)() == tea.Quit() {
 		t.Fatal("left with an answer on its way")
 	}
 	buf := []byte("\x1b[8;24;80t\x1b[12;1Rq")

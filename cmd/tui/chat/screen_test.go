@@ -263,8 +263,10 @@ func TestFramesWaitTheirTurn(t *testing.T) {
 	start := time.Now()
 	s.draw([]string{"one"})
 	s.drain()
-	if s.ready(false) || s.ready(false) {
-		t.Fatal("the next frame didn't wait")
+	for range 2 { // It asks to be woken only once.
+		if s.ready(false) {
+			t.Fatal("the next frame didn't wait")
+		}
 	}
 	if !s.ready(true) {
 		t.Fatal("a key waited for the frame before it")

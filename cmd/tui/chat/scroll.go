@@ -17,19 +17,18 @@ type showing struct{ output, thinking bool }
 // A block is one printed piece of the conversation. It keeps what it was made
 // from, so a toggle can redraw it in place.
 type block struct {
-	text   []string // fixed rows
-	rowsOf func() []string
+	text   []string        // fixed rows
+	rowsOf func() []string // rows as they are, with blank ones at the ends
 	make   func(width int) string
 	steps  []chatEntry // reads and searches in a row, with the thinking between them
 	step   *chatEntry
 
 	edge    bool    // starts at the left edge, not in the text column
-	joins   bool    // sits right under the block before it, or the shell
-	section bool    // starts a new part of an answer, two rows down
+	gap     gap     // above it
 	past    bool    // above what the shell has written since
 	gone    bool    // leaves the conversation when an earlier message is sent again
 	cut     bool    // its top scrolled away before the window changed size
-	over    int     // letters in that part
+	hidden  int     // letters in that part
 	shown   showing // the settings that produced printed
 	printed []string
 	wide    int // the window when it was printed, if its bands wrap like text
@@ -59,9 +58,20 @@ func (b *block) rows(width int, show showing) []string {
 	return b.text
 }
 
-// above is the space between the block and the one before it.
-func (b *block) above() []string {
-	if b.section {
+// gap is the space between a block and what's above it.
+type gap int
+
+const (
+	oneRow  gap = iota
+	noRow       // it goes on right under it
+	twoRows     // it starts a new part of an answer
+)
+
+func (g gap) rows() []string {
+	switch g {
+	case noRow:
+		return nil
+	case twoRows:
 		return []string{"", ""}
 	}
 	return []string{""}
@@ -119,24 +129,19 @@ func (m *transcript) layOut(i int) []string {
 	b := &m.blocks[i]
 	rows := b.render(m.size.width, m.show)
 	if b.changed(m.show) {
-		b.cut, b.over = false, 0
+		b.cut, b.hidden = false, 0
 	}
 	b.printed, b.shown = nil, m.show
 	if len(rows) == 0 {
 		return nil
 	}
-	gap := i > 0 || !b.joins
-	for j := i - 1; j >= 0; j-- {
-		if before := &m.blocks[j]; !before.past && len(before.printed) > 0 {
-			gap = !b.joins
-			break
-		}
+	above := b.gap
+	if above == noRow && i > 0 && !slices.ContainsFunc(m.blocks[:i], func(b block) bool { return !b.past && len(b.printed) > 0 }) {
+		above = oneRow // What it went on from isn't there anymore.
 	}
-	if gap {
-		rows = append(b.above(), rows...)
-	}
+	rows = append(above.rows(), rows...)
 	if b.cut {
-		rows = after(rows, b.over, b.edge)
+		rows = after(rows, b.hidden, b.edge)
 	}
 	for i, row := range rows {
 		rows[i] = strings.TrimRight(row, " ") // Terminals disagree on whether to wrap those too.
@@ -201,7 +206,7 @@ func (m *transcript) print() {
 func (m *transcript) replace(over int, rows []string) {
 	m.steps = append(m.steps, step{rows: rows, over: over, clear: m.wipe})
 	if m.wipe {
-		m.below, m.least, m.since = m.size.height, m.size.height, m.size.height
+		m.cleared(m.size.height)
 	}
 	m.moved(-over)
 	for _, row := range rows {
@@ -209,30 +214,16 @@ func (m *transcript) replace(over int, rows []string) {
 	}
 }
 
-// moved keeps count as the live view moves down, until it's at the bottom.
-func (m *transcript) moved(rows int) {
-	m.height += rows
-	m.since += rows
-	m.below, m.least = max(0, m.below-rows), max(0, m.least-rows)
+// clearScreen makes the next print start on an empty screen.
+func (m *transcript) clearScreen() {
+	m.lost(m.size.height)
+	m.wipe = true
 }
 
-// room is how many printed rows are still on screen above the live view.
-func (m *transcript) room() int { return max(0, m.size.height-m.below) }
-
-func (m *transcript) drawn(view []string) {
-	m.view, m.below, m.least = view, max(m.below, len(view)), max(m.least, len(view))
-}
-
-// lost is for a window that changed size. How many rows above the live view are
-// still on screen depends on the terminal, so none are touched until it says.
-func (m *transcript) lost() { m.below = m.size.height }
-
-// asked is when the terminal looks where its cursor is, some rows down the live
-// view, and found when its answer is here.
-func (m *transcript) asked(down int) { m.since, m.least, m.down = 0, 0, down }
-
-func (m *transcript) found(row int) {
-	m.below = max(m.least, m.size.height-row+m.down-m.since)
+// placed is for when the terminal said where its cursor is. What had to wait for
+// that can be drawn again now.
+func (m *transcript) placed(row int) {
+	m.found(row, m.size.height)
 	m.stale = m.stale || m.resized
 }
 
@@ -240,7 +231,7 @@ func (m *transcript) found(row int) {
 // belong to the terminal and stay as they were.
 func (m *transcript) redraw() {
 	m.stale = false
-	room, resized := m.room(), m.resized
+	room, resized := m.room(m.size.height), m.resized
 	if room == 0 {
 		m.print() // The rest can wait for the terminal to say what's on screen.
 		return
@@ -257,7 +248,7 @@ func (m *transcript) redraw() {
 			}
 			if resized {
 				b.cut = true
-				b.over += letters(b.printed[:len(b.printed)-lines])
+				b.hidden += letters(b.printed[:len(b.printed)-lines])
 			} else {
 				visible = rows
 			}
@@ -340,8 +331,8 @@ func (m *transcript) all(width int) []string {
 		if len(lines) == 0 {
 			continue
 		}
-		if len(rows) > 0 && !b.joins {
-			rows = append(rows, b.above()...)
+		if len(rows) > 0 {
+			rows = append(rows, b.gap.rows()...)
 		}
 		rows = append(rows, lines...)
 	}

@@ -272,7 +272,7 @@ func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cm
 	result := local.Run(snapshot)
 	m.notice = ""
 	// Above an answer that fills the screen, nobody would see it.
-	if m.turn != nil && result.Text != "" && len(m.transcript.view)+strings.Count(result.Text, "\n")+1 >= m.layout.height {
+	if m.turn != nil && result.Text != "" && m.transcript.rows+strings.Count(result.Text, "\n")+1 >= m.layout.height {
 		output := tui.TerminalText(result.Text)
 		return m.openPage(tui.TerminalText(text), "Command output", func(width int) []string {
 			return strings.Split(ansi.Wrap(output, width, ""), "\n")

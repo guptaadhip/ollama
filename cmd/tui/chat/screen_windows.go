@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"context"
 	"os"
 
 	"golang.org/x/sys/windows"
@@ -24,9 +25,13 @@ func rawTerminal() (func(), error) {
 		undo()
 		return nil, err
 	}
+	if !term.IsTerminal(int(out)) {
+		return undo, nil
+	}
 	var mode uint32
 	if err := windows.GetConsoleMode(out, &mode); err != nil {
-		return undo, nil
+		undo()
+		return nil, err
 	}
 	_ = windows.SetConsoleMode(out, mode|windows.ENABLE_PROCESSED_OUTPUT|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING|windows.DISABLE_NEWLINE_AUTO_RETURN)
 	return func() {
@@ -36,7 +41,7 @@ func rawTerminal() (func(), error) {
 }
 
 // On Windows a new size comes with the keys.
-func watchSize(in *consoleInput, changed func()) {
+func watchSize(_ context.Context, in *consoleInput, changed func()) {
 	if in != nil {
 		in.resized = changed
 	}

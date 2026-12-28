@@ -5,25 +5,22 @@ import (
 	"io"
 	"slices"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/charmbracelet/x/ansi"
 )
 
 // screen owns the terminal. Finished text goes into the normal scrollback, and
-// under it are the rows that still change. One goroutine writes, so a slow
-// terminal holds up neither typing nor the answer.
+// under it are the rows that still change.
 //
 // Between frames the cursor rests on the first live row. A narrower window wraps
 // the rows under it, and that place stays right even if the window changed before
 // a frame made for the old one arrives. Kitty is the exception: it only keeps track
 // of the cursor after the last text.
 type screen struct {
-	out           io.Writer
+	*frameWriter
 	kitty, focus  bool   // what the terminal is asked for
 	title         string // of the tab
-	wake          func() // called when a frame that had to wait can be drawn
+	raw           func() // puts the line settings back
 	width, height int
 
 	waiting []step   // for the next frame
@@ -38,31 +35,22 @@ type screen struct {
 	page     []string // the rows on the full screen
 	full     bool
 	locate   bool // ask where the cursor is, after the next frame
-
-	mu           sync.Mutex
-	written      *sync.Cond
-	busy, late   bool // a frame is being written, and another one waits for it
-	key          bool // that one shows a key
-	timer        bool
-	drawn, typed time.Time
-	frames       chan []byte
-	open         bool
-	raw          func() // puts the line settings back
 }
 
-// A step comes before the live rows of a frame.
+// A step comes before the live rows of a frame. It opens or closes the full
+// screen, sends a sequence, or prints rows.
 type step struct {
+	page  int  // 1 opens the full screen, -1 closes it
+	wheel bool // takes the mouse wheel there, but then text can't be selected
+
+	mode string // a sequence that leaves the cursor where it is
+
 	rows  []string // finished text
-	over  int      // rows above the live ones that it replaces
-	clear bool     // the screen first
-	mode  string   // a sequence that leaves the cursor where it is
-	page  int      // 1 opens the full screen, -1 closes it
-	wheel bool     // for the full screen. Without it, text can be selected.
+	over  int      // how many rows above the live ones it replaces
+	clear bool     // clears the screen first
 }
 
 const (
-	frameEvery = 16 * time.Millisecond
-
 	// eraseBelow clears from the cursor's row down. The first row goes on its own:
 	// tmux saves the whole screen in its history when it is erased from the top.
 	eraseBelow = ansi.EraseEntireLine + ansi.SaveCursor + "\x1b[B\r" + ansi.EraseScreenBelow + ansi.RestoreCursor
@@ -71,64 +59,15 @@ const (
 )
 
 func newScreen(out io.Writer, width, height int, wake func()) *screen {
-	s := &screen{out: out, width: width, height: height, wake: wake, frames: make(chan []byte, 1)}
-	s.written = sync.NewCond(&s.mu)
-	go func() {
-		for frame := range s.frames {
-			_, _ = s.out.Write(frame)
-			s.mu.Lock()
-			late := s.late
-			s.busy, s.late = false, false
-			s.written.Broadcast()
-			s.mu.Unlock()
-			if late {
-				go s.wake()
-			}
-		}
-	}()
-	return s
-}
-
-// ready reports whether to draw now. If not, wake is called when it's time. A
-// key doesn't wait for the frame before it, only for the last key.
-func (s *screen) ready(typed bool) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	switch wait := frameEvery - now.Sub(s.drawn); {
-	case !s.open:
-		return false
-	case s.busy:
-		s.late, s.key = true, s.key || typed
-		return false
-	case wait <= 0, (typed || s.key) && now.Sub(s.typed) >= frameEvery:
-		if typed || s.key {
-			s.typed, s.key = now, false
-		}
-		return true
-	case !s.timer:
-		s.timer = true
-		time.AfterFunc(wait, func() {
-			s.mu.Lock()
-			s.timer = false
-			s.mu.Unlock()
-			s.wake()
-		})
-	}
-	return false
+	return &screen{frameWriter: newFrameWriter(out, wake), width: width, height: height}
 }
 
 // draw hands over a frame: what's waiting, then the live rows. Only call it when
 // the screen is ready.
 func (s *screen) draw(rows []string) {
-	frame := s.frame(rows)
-	if len(frame) == 0 {
-		return
+	if frame := s.frame(rows); len(frame) > 0 {
+		s.write(frame)
 	}
-	s.mu.Lock()
-	s.busy, s.drawn = true, time.Now()
-	s.mu.Unlock()
-	s.frames <- frame
 }
 
 func (s *screen) do(steps ...step) { s.waiting = append(s.waiting, steps...) }
@@ -175,7 +114,7 @@ func (s *screen) frame(rows []string) []byte {
 			if step.wheel {
 				b.WriteString(wheelOn)
 			}
-			if s.kitty { // It has a set of keys for each screen.
+			if s.kitty { // It keeps the keys of each screen apart.
 				b.WriteString(s.keys(true))
 			}
 			s.full, s.page = true, nil
@@ -326,15 +265,6 @@ func rowSize(line string, width int) (rows, column int) {
 	return rows, column
 }
 
-// drain waits for the terminal to take the last frame.
-func (s *screen) drain() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for s.busy {
-		s.written.Wait()
-	}
-}
-
 // acquire takes the terminal, and release gives it back as it was, for good or
 // for a program that needs it.
 func (s *screen) acquire() error {
@@ -342,9 +272,8 @@ func (s *screen) acquire() error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.open, s.raw = true, raw
-	s.mu.Unlock()
+	s.raw = raw
+	s.setOpen(true)
 	s.lost()
 	s.back = 0
 	s.do(step{mode: "\r" + s.modes(true)})
@@ -352,11 +281,7 @@ func (s *screen) acquire() error {
 }
 
 func (s *screen) release() {
-	s.mu.Lock()
-	open := s.open
-	s.open = false
-	s.mu.Unlock()
-	if !open {
+	if !s.setOpen(false) {
 		return
 	}
 	s.drain()
@@ -367,6 +292,12 @@ func (s *screen) release() {
 	}
 	_, _ = s.out.Write(slices.Concat(frame, []byte(eraseBelow+s.modes(false))))
 	s.raw()
+}
+
+// close is for when the program is done with the terminal.
+func (s *screen) close() {
+	s.release()
+	close(s.frames)
 }
 
 // onPanic gives the terminal back before the program goes down. Defer it.

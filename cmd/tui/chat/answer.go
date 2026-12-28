@@ -2,37 +2,37 @@ package chat
 
 import (
 	"slices"
+	"sort"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-// liveAnswer is an answer while it's written. What later words can't change
-// moves to the scrollback: a line of text, a list item, a line of code, a table.
-// Only the last of those is laid out again, so an update costs the same however
-// long the answer is.
+// liveAnswer is an answer while it's written. It comes in parts: a line of text, a
+// list item, a line of code, a table. Later words only change the last one, so the
+// others are printed, and an update costs the same however long the answer is.
 type liveAnswer struct {
 	all     strings.Builder
-	text    string // from the last printed part on, which decides the gap after it
-	printed int    // the length of that part
-	joins   bool   // no gap above what's next
-	section bool   // or two rows, for a new part of the answer
-	parts   parts
+	text    string    // from the last printed part on, which decides the gap after it
+	printed int       // the length of that part
+	gap     gap       // above what's next
+	begun   bool      // there was more than blank lines
+	parts   parts     // finds where the last part starts
+	kind    partKind  // of the last part
 	code    *codeText // the block being written
 	inner   liveCode  // code inside a list item
 	table   *markdownTable
 	tabled  int // how much of text is in the table
+	long    longText
 }
 
 // above is the space between what's printed and the live rows.
 func (r *liveResponse) above() []string {
-	apart := r.apart || r.thinking.all.Len() > 0
-	if r.answer.joins && !apart {
-		return nil
+	if r.apart || r.thinking.all.Len() > 0 {
+		return oneRow.rows()
 	}
-	return (&block{section: r.answer.section && !apart}).above()
+	return r.answer.gap.rows()
 }
 
 // hold is the empty rows that keep the prompt where it is when an answer gets
@@ -48,6 +48,10 @@ func (m *transcript) hold(rows, most int) []string {
 
 func (a *liveAnswer) add(text string) {
 	a.all.WriteString(text)
+	if !a.begun {
+		text = strings.TrimLeft(text, "\r\n")
+		a.begun = text != ""
+	}
 	a.text += text
 }
 
@@ -55,46 +59,48 @@ func (a *liveAnswer) add(text string) {
 // whole text it was cut from.
 func (a *liveAnswer) from(text string, printed int) {
 	a.text, a.printed = strings.Clone(text), printed
-	a.table = nil
+	a.table, a.long = nil, longText{}
 }
 
 // commit moves the finished parts of the answer into the conversation.
 func (m *transcript) commit(wordWrap bool) {
-	a := &m.live.answer
-	if a.code == nil && a.printed == 0 && a.parts.kind == partNone && !a.joins {
-		a.text = strings.TrimLeft(a.text, "\r\n")
-		a.parts = parts{}
-	}
-	for {
-		if a.code != nil {
-			if !m.commitCode() {
-				return
-			}
-			continue
-		}
-		if !wordWrap {
+	for more := true; more; {
+		switch {
+		case m.live.answer.code != nil:
+			more = m.commitCode()
+		case wordWrap:
+			more = m.commitParts()
+		default:
 			m.commitLines()
-			return
+			more = false
 		}
-		before, start := a.parts.read(a.text)
-		if start > a.printed {
-			m.addPart(a.text[:a.printed], a.text[a.printed:start])
-			a.parts.moved(before)
-			a.from(a.text[before:], start-before)
-		}
-		fence, rest, whole := strings.Cut(a.text[a.printed:], "\n")
-		if !whole || !strings.HasPrefix(strings.TrimSpace(fence), "```") {
-			return
-		}
-		a.code = &codeText{language: markdownCodeFenceLanguage(strings.TrimSpace(fence))}
-		a.block()
-		a.from(rest, 0)
 	}
 }
 
-// block finds the space above a block of code or a table.
-func (a *liveAnswer) block() {
-	_, a.joins, a.section = partRows(tui.TerminalText(a.text[:a.printed]), "```\nx\n```", 80, false, nil)
+// commitParts moves every part but the last, and reports whether code starts there.
+func (m *transcript) commitParts() bool {
+	a := &m.live.answer
+	before, start, kind := a.parts.read(a.text)
+	a.kind = kind
+	if start > a.printed {
+		m.addPart(a.text[:a.printed], a.text[a.printed:start])
+		last := shorten(a.text[before:start])
+		a.parts.moved(start - len(last))
+		a.from(last+a.text[start:], len(last))
+	}
+	fence, rest, whole := strings.Cut(a.text[a.printed:], "\n")
+	if !whole || !isFence(fence) {
+		return false
+	}
+	a.code = &codeText{language: markdownCodeFenceLanguage(strings.TrimSpace(fence))}
+	a.findGap()
+	a.from(rest, 0)
+	return true
+}
+
+// findGap finds the space above a block of code or a table.
+func (a *liveAnswer) findGap() {
+	_, a.gap = partRows(tui.TerminalText(a.text[:a.printed]), "```\nx\n```", 80, false, nil)
 }
 
 // commitCode moves whole lines of code, and reports whether the block ended.
@@ -109,7 +115,7 @@ func (m *transcript) commitCode() bool {
 			break
 		}
 		at += len(line) + 1
-		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+		if isFence(line) {
 			a.code = nil
 		} else {
 			code.add(line)
@@ -129,9 +135,12 @@ func (m *transcript) commitCode() bool {
 
 func (m *transcript) addCode(code *codeText, from int) {
 	a, to := &m.live.answer, len(code.lines)
+	if code.color() {
+		m.faded = true
+	}
 	if to > from {
-		m.addToAnswer(block{rowsOf: func() []string { return hang(code.rows(from, to)) }, joins: a.joins, section: a.section})
-		a.joins, a.section = true, false
+		m.addToAnswer(block{rowsOf: func() []string { return hang(code.rows(from, to)) }, gap: a.gap})
+		a.gap = noRow
 	}
 }
 
@@ -143,40 +152,74 @@ func (m *transcript) commitLines() {
 	if done == "" {
 		return
 	}
-	m.addToAnswer(block{text: strings.Split(tui.TerminalText(done), "\n"), joins: a.joins})
-	a.joins, a.section, a.parts = true, false, parts{}
+	m.addToAnswer(block{text: strings.Split(tui.TerminalText(done), "\n"), gap: a.gap})
+	a.gap, a.parts = noRow, parts{}
 	a.from(text[len(done)+1:], 0)
 }
 
 // addToAnswer keeps a gap after anything that isn't part of the answer.
 func (m *transcript) addToAnswer(b block) {
-	b.joins, b.section = b.joins && !m.live.apart, b.section && !m.live.apart
+	if m.live.apart {
+		b.gap = oneRow
+	}
 	m.add(b)
 	m.live.apart = false
 }
 
-// addPart prints part of an answer the way it looks after what's before it.
+// addPart prints part of an answer the way it looks after the part before it.
 func (m *transcript) addPart(before, text string) {
 	before, text = tui.TerminalText(before), tui.TerminalText(text)
-	rows, joins, section := partRows(before, text, m.size.width, true, nil)
+	width := m.size.width - gutter
+	rows, gap := partRows(before, text, width, true, nil)
 	if len(rows) == 0 {
 		return
 	}
-	m.addToAnswer(block{make: func(width int) string {
-		rows, _, _ := partRows(before, text, width, true, nil)
-		return strings.Join(rows, "\n")
-	}, joins: joins, section: section})
+	m.addToAnswer(block{make: func(w int) string {
+		if rows == nil || w != width {
+			rows, _ = partRows(before, text, w, true, nil)
+		}
+		text := strings.Join(rows, "\n")
+		rows = nil // It's printed now. The next time, the colors can be different.
+		return text
+	}, gap: gap})
 }
 
-func partRows(before, text string, width int, scrollback bool, live *liveCode) (rows []string, joins, section bool) {
-	rows = strings.Split(renderAnswer(before+text, width, scrollback, live), "\n")
-	above := trimBlank(strings.Split(renderAnswer(before, width, scrollback, live), "\n"))
-	rows = trimBlank(rows[min(len(above), len(rows)):])
-	gap := 0
-	for len(rows) > 0 && strings.TrimSpace(rows[0]) == "" {
-		rows, gap = rows[1:], gap+1
+// shorten cuts what's in the middle of a printed part. The next one only needs to
+// know what kind it follows, and looks at it in every frame.
+func shorten(part string) string {
+	line, rest, _ := strings.Cut(part, "\n")
+	if bar, more, _ := strings.Cut(rest, "\n"); strings.Contains(line, "|") && isMarkdownTableSeparator(bar) {
+		for row, after, ok := strings.Cut(more, "\n"); ok && strings.Contains(row, "|"); row, after, ok = strings.Cut(more, "\n") {
+			more = after
+		}
+		return line + "\n" + bar + "\n" + more
 	}
-	return rows, len(above) > 0 && gap == 0, len(above) > 0 && gap > 1
+	const enough = 40
+	if len(line) > 2*enough {
+		if at := strings.IndexByte(line[enough:], ' '); at > 0 {
+			return line[:enough+at] + part[len(line):]
+		}
+	}
+	return part
+}
+
+// partRows lays out text and tells how far it is from the part before it. The
+// renderer decides that, so it draws both.
+func partRows(before, text string, width int, scrollback bool, live *liveCode) (rows []string, above gap) {
+	rows = strings.Split(renderAnswer(before+text, width, scrollback, live), "\n")
+	printed := trimBlank(strings.Split(renderAnswer(before, width, scrollback, live), "\n"))
+	rows = trimBlank(rows[min(len(printed), len(rows)):])
+	blank := 0
+	for len(rows) > 0 && strings.TrimSpace(rows[0]) == "" {
+		rows, blank = rows[1:], blank+1
+	}
+	switch {
+	case len(printed) == 0 || blank == 1:
+		return rows, oneRow
+	case blank == 0:
+		return rows, noRow
+	}
+	return rows, twoRows
 }
 
 func trimBlank(rows []string) []string {
@@ -193,7 +236,7 @@ func (m *transcript) end(wordWrap bool) {
 	rest := a.text[a.printed:]
 	switch {
 	case a.code != nil:
-		if from := len(a.code.lines); strings.TrimSpace(rest) != "" && !strings.HasPrefix(strings.TrimSpace(rest), "```") {
+		if from := len(a.code.lines); strings.TrimSpace(rest) != "" && !isFence(rest) {
 			a.code.add(rest)
 			m.addCode(a.code, from)
 		}
@@ -201,47 +244,104 @@ func (m *transcript) end(wordWrap bool) {
 	case wordWrap:
 		m.addPart(a.text[:a.printed], rest)
 	default:
-		m.addToAnswer(block{text: strings.Split(tui.TerminalText(strings.TrimRight(rest, "\n")), "\n"), joins: a.joins})
+		m.addToAnswer(block{text: strings.Split(tui.TerminalText(strings.TrimRight(rest, "\n")), "\n"), gap: a.gap})
 	}
 }
 
 // rows lays out the part still being written.
 func (a *liveAnswer) rows(width, limit int, wordWrap bool) []string {
-	if a.code == nil && wordWrap && a.parts.kind == partTable {
-		return a.tableRows(width, limit)
-	}
-	rest := tui.TerminalText(a.text[a.printed:])
 	switch {
 	case a.code != nil:
-		if words := strings.TrimSpace(rest); words != "" && (strings.HasPrefix("```", words) || strings.HasPrefix(words, "```")) {
+		rest := tui.TerminalText(a.text[a.printed:])
+		if words := strings.TrimSpace(rest); isFence(rest) || words != "" && strings.HasPrefix("```", words) {
 			rest = "" // It will end the code.
 		}
 		return hang(wrapHighlightedMarkdownCode(a.code.last(rest), max(1, width-1-gutter)))
 	case !wordWrap:
-		return strings.Split(ansi.Hardwrap(rest, width, true), "\n")
+		return strings.Split(ansi.Hardwrap(tui.TerminalText(a.text[a.printed:]), width, true), "\n")
+	case a.kind == partTable:
+		return a.tableRows(width, limit)
 	}
-	rows, joins, section := partRows(tui.TerminalText(a.text[:a.printed]), closeMarks(rest), width, false, &a.inner)
-	if a.joins, a.section = joins, section; len(rows) == 0 {
-		return nil
+	long := &a.long
+	if width != long.width {
+		*long = longText{width: width}
 	}
-	return strings.Split(ansi.Hardwrap(strings.Join(rows, "\n"), width, true), "\n")
+	rest, before := a.text[a.printed+long.at:], ""
+	if long.at == 0 {
+		before = tui.TerminalText(a.text[:a.printed])
+	}
+	rows, gap := a.layOut(before, rest, width)
+	if long.at == 0 {
+		a.gap = gap
+	}
+	if a.kind == partText {
+		rows = append(slices.Clone(long.rows), long.cut(a, rest, rows, limit)...)
+	}
+	return rows
+}
+
+func (a *liveAnswer) layOut(before, text string, width int) (rows []string, above gap) {
+	rows, above = partRows(before, closeMarks(tui.TerminalText(text)), width, false, &a.inner)
+	if len(rows) > 0 {
+		rows = strings.Split(ansi.Hardwrap(strings.Join(rows, "\n"), width, true), "\n")
+	}
+	return rows, above
 }
 
 func (a *liveAnswer) tableRows(width, limit int) []string {
 	if a.table == nil {
 		a.table, a.tabled = &markdownTable{}, a.printed
-		a.block()
+		a.findGap()
 	}
 	for {
 		line, _, whole := strings.Cut(a.text[a.tabled:], "\n")
 		if !whole {
 			break
 		}
-		a.table.add(tui.TerminalText(line))
+		if strings.TrimSpace(line) != "" {
+			a.table.add(tui.TerminalText(line))
+		}
 		a.tabled += len(line) + 1
 	}
 	return a.table.draw(max(12, width-1), limit)
 }
+
+// longText keeps the rows at the top of a paragraph without line breaks, so only
+// its end is laid out again.
+type longText struct {
+	rows  []string // the last of those
+	at    int      // how much of the text is in them
+	width int
+	wait  int // rows until it's worth another try
+}
+
+// cut keeps what won't change of rows, and returns the rest.
+func (l *longText) cut(a *liveAnswer, text string, rows []string, limit int) []string {
+	if len(rows) < 2*limit+l.wait {
+		return rows
+	}
+	lay := func(text string) []string {
+		rows, _ := a.layOut("", text, l.width)
+		return rows
+	}
+	// Marks that are still open there would change the rows after it. Then a row
+	// further up can still do.
+	for n := len(rows) - limit; n > len(rows)-limit-5; n-- {
+		next := sort.Search(len(text), func(i int) bool { return len(lay(text[:i])) > n })
+		at := strings.LastIndexByte(text[:next], ' ') + 1
+		if at > 0 && slices.Equal(lay(text[:at-1]), rows[:n]) && slices.Equal(lay(text[at:]), rows[n:]) {
+			l.rows = append(l.rows, rows[:n]...)
+			l.rows = slices.Clone(l.rows[max(0, len(l.rows)-limit):])
+			l.at, l.wait = l.at+at, 0
+			return rows[n:]
+		}
+	}
+	l.wait += limit
+	return rows
+}
+
+// isFence reports whether a line starts or ends a block of code.
+func isFence(line string) bool { return strings.HasPrefix(strings.TrimSpace(line), "```") }
 
 type partKind int
 
@@ -267,13 +367,13 @@ type parts struct {
 }
 
 // read returns where the last part starts, and the one before it.
-func (p *parts) read(text string) (before, start int) {
+func (p *parts) read(text string) (before, start int, kind partKind) {
 	for {
 		line, _, whole := strings.Cut(text[p.at:], "\n")
 		if !whole {
 			next := *p
 			next.line(line, false)
-			return next.before, next.start
+			return next.before, next.start, next.kind
 		}
 		p.line(line, true)
 		p.at += len(line) + 1
@@ -290,7 +390,7 @@ func (p *parts) line(line string, whole bool) {
 		p.blank = true
 		return
 	}
-	fence := strings.HasPrefix(words, "```")
+	fence := isFence(line)
 	switch {
 	case p.code:
 		p.code = !fence
@@ -348,45 +448,17 @@ func (p *parts) begin(line, words string, fence bool) {
 	}
 }
 
-// codeText is code that's printed as it's written. Every part of the block shares
-// it, so a new theme colors all of them once.
-type codeText struct {
-	language, style string
-	lines, colored  []string
-}
-
-func (c *codeText) add(line string) {
-	c.lines = append(c.lines, strings.ReplaceAll(tui.TerminalText(strings.TrimRight(line, "\r")), "\t", "    "))
-}
-
-func (c *codeText) rows(from, to int) []string {
-	if style := markdownCodeStyle(); style != c.style {
-		c.style, c.colored = style, nil
-	}
-	if len(c.colored) < len(c.lines) {
-		c.colored = append(c.colored, colorFrom(c.language, c.lines, len(c.colored))...)
-	}
-	return slices.Clone(c.colored[from:to])
-}
-
-// last colors the line being written.
-func (c *codeText) last(line string) string {
-	colored, _ := colorCode(c.language, strings.ReplaceAll(line, "\t", "    "))
-	return colored
-}
-
 // liveThoughts lays out thinking as it's written, each finished line once.
 type liveThoughts struct {
 	all   strings.Builder
 	rows  []string
 	read  int
 	width int
-	dark  bool
 }
 
 func (t *liveThoughts) lines(width, limit int) []string {
-	if dark := lipgloss.HasDarkBackground(); width != t.width || dark != t.dark {
-		t.rows, t.read, t.width, t.dark = nil, 0, width, dark
+	if width != t.width {
+		t.rows, t.read, t.width = nil, 0, width
 	}
 	text := t.all.String()
 	for {
