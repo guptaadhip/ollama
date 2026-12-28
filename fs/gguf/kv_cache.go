@@ -32,6 +32,15 @@ func (m *Metadata) uintArray(key string, defaultValue uint64) []uint64 {
 		}
 		return out
 	}
+	if bools := value.Bools(); len(bools) > 0 {
+		out := make([]uint64, len(bools))
+		for i, v := range bools {
+			if v {
+				out[i] = 1
+			}
+		}
+		return out
+	}
 	if n, ok := m.UintOK(key); ok {
 		return []uint64{n}
 	}

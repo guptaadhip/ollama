@@ -175,6 +175,19 @@ func TestSWALayers(t *testing.T) {
 			want: 3,
 		},
 		{
+			// Per-block flags are written as a GGUF bool array by some
+			// converters. Both flag keys are boolean by nature, so neither can
+			// rely on the array arriving as integers.
+			name: "explicit pattern array as bools",
+			kv: gguftest.KV{
+				"general.architecture":                    "gemma3",
+				"gemma3.block_count":                      uint32(4),
+				"gemma3.attention.sliding_window":         uint32(1024),
+				"gemma3.attention.sliding_window_pattern": []bool{true, false, true, true},
+			},
+			want: 3,
+		},
+		{
 			// A model without sliding-window attention caps nothing.
 			name: "qwen35 has no sliding-window blocks",
 			kv:   qwen35KV(),
@@ -290,6 +303,19 @@ func TestAttentionLayers(t *testing.T) {
 				"qwen35.block_count":                uint32(4),
 				"qwen35.full_attention_interval":    uint32(4),
 				"qwen35.attention.recurrent_layers": []int32{1, 0, 1, 0},
+			},
+			want: 2,
+		},
+		{
+			// Converters write recurrent_layers as a GGUF bool array, not as
+			// integers: qwen4exp carries 41 bools. Reading only integer arrays
+			// silently falls through to counting every block as attention.
+			name: "recurrent_layers as a bool array",
+			kv: gguftest.KV{
+				"general.architecture":                "qwen4exp",
+				"qwen4exp.block_count":                uint32(4),
+				"qwen4exp.full_attention_interval":    uint32(4),
+				"qwen4exp.attention.recurrent_layers": []bool{true, false, true, false},
 			},
 			want: 2,
 		},
